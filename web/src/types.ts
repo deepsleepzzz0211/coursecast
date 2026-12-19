@@ -5,6 +5,7 @@ export interface ProjectEntry {
   stage: string
   created_at: string
   progress: { slides: boolean; script: boolean; person?: boolean; film?: boolean }
+  failed?: { stage: string; error: string } | null
 }
 
 export interface CmdError {

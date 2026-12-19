@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main, mvp]
+  pull_request:
+    branches: [main, mvp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # PR 被新提交覆盖时取消旧跑；main/mvp 的 push 保留完整记录
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check (windows)
+    # 产品只面向 Windows（keyring windows-native、NSIS 打包），
+    # 且 Linux 上 keyring 无后端无法编译，因此只在 windows-latest 跑。
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: rustfmt
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # 套件是自适应的：vendor 模型 / onnxruntime 缺失的用例自动跳过；
+      # windows-latest 镜像自带 ffmpeg，渲染类测试可直接跑。
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Frontend typecheck
+        run: |
+          npm --prefix web ci
+          npm --prefix web exec -- vue-tsc --noEmit
+
+      - name: Frontend build
+        run: npm --prefix web run build

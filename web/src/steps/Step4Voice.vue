@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ElMessage } from "element-plus";
-import { call, inTauri } from "../api";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { assetUrl, call, inTauri } from "../api";
+import { notify } from "../notify";
 import { wizard } from "../wizard";
 import type { EdgeVoice, ProjectEntry, VoiceEngineKind } from "../types";
 
@@ -15,6 +15,7 @@ const keyInputRef = ref<any>(null);
 const hasKey = ref(false);
 const keyInput = ref("");
 const savingKey = ref(false);
+const editingKey = ref(false);
 const refName = ref<string | null>(null);
 const refDuration = ref<number | null>(null);
 const uploadingRef = ref(false);
@@ -28,9 +29,35 @@ const dragOver = ref(false);
 const canPreview = computed(
   () => engine.value === "edge" || (hasKey.value && !!refName.value && consent.value)
 );
+
+/** MiMo 生成前的三项前置条件。顺序与用户实际操作的顺序一致。 */
+const mimoChecks = computed(() => [
+  {
+    key: "key",
+    label: "MiMo API Key",
+    desc: hasKey.value ? "已保存到系统凭据存储" : "在 MiMo 控制台创建后粘贴保存",
+    done: hasKey.value,
+  },
+  {
+    key: "ref",
+    label: "参考音频",
+    desc: refName.value
+      ? `已入库${refDuration.value ? `（${refDuration.value.toFixed(1)} 秒）` : ""}`
+      : "上传 10–30 秒本人说话的录音（mp3 / wav / m4a）",
+    done: !!refName.value,
+  },
+  {
+    key: "consent",
+    label: "声音授权",
+    desc: consent.value ? "已确认声音归属" : "勾选下方「声音授权确认」",
+    done: consent.value,
+  },
+]);
+const remaining = computed(() => mimoChecks.value.filter((c) => !c.done).length);
 const footerHint = computed(() => {
-  if (engine.value === "edge") return "Edge 朗读无需声音授权，生成时使用所选音色";
-  return consent.value ? "授权已确认" : "MiMo 克隆需要勾选授权；也可以改用 Edge 朗读";
+  if (engine.value === "edge") return "Edge 朗读无需 Key 和声音授权，可直接继续";
+  if (remaining.value === 0) return "3 项已完成，可以继续";
+  return `还差 ${remaining.value} 项，生成前需要补齐`;
 });
 
 let unlisten: (() => void) | null = null;
@@ -81,11 +108,8 @@ async function persistPreference(nextEngine: VoiceEngineKind, nextVoice: EdgeVoi
     engine.value = v.tts?.engine === "edge" ? "edge" : "mimo";
     edgeVoice.value = v.tts?.edge_voice === "yunxi" ? "yunxi" : "xiaoxiao";
     wizard.engine = engine.value;
-    ElMessage.success(
-      engine.value === "edge" ? "已切换为 Edge 朗读（免 Key）" : "已切换为 MiMo 克隆音色"
-    );
   } else {
-    ElMessage.error(v.error?.message || "保存配音方式失败");
+    notify.error(v.error?.message || "保存配音方式失败");
     await refresh();
   }
   engineSaving.value = false;
@@ -107,20 +131,34 @@ function focusKeyInput() {
   keyInputRef.value?.focus?.();
 }
 
+/** 进入“更换 Key”态：立即清空输入框，旧 Key 仍然有效直到新 Key 保存成功。 */
+async function startEditKey() {
+  editingKey.value = true;
+  keyInput.value = "";
+  await nextTick();
+  focusKeyInput();
+}
+
+/** 放弃更换：回到只读状态，旧 Key 保持不变。 */
+function cancelEditKey() {
+  editingKey.value = false;
+  keyInput.value = "";
+}
+
 async function saveKey() {
   const key = keyInput.value.trim();
   if (!key) {
-    ElMessage.warning("请输入 MiMo API Key；没有 Key 可跳过本步，生成时自动使用兜底音色");
+    notify.warning("请先粘贴 MiMo API Key；暂时没有 Key 可以改用 Edge 朗读");
     return;
   }
   savingKey.value = true;
   const v = await call<any>("voice_configure", { projectId: props.project.project_id, apiKey: key });
   if (v.ok) {
     hasKey.value = true;
+    editingKey.value = false;
     keyInput.value = "";
-    ElMessage.success("API Key 已保存到系统凭据存储（不会出现在任何文件与日志中）");
   } else {
-    ElMessage.error(v.error?.message || "保存失败");
+    notify.error(v.error?.message || "保存失败");
   }
   savingKey.value = false;
 }
@@ -136,7 +174,6 @@ async function uploadRef(path: string) {
   if (v.ok) {
     refName.value = v.audio?.path || "source/voice_ref.wav";
     refDuration.value = v.audio?.duration_sec ?? null;
-    ElMessage.success(`参考音频已入库（${Math.round(refDuration.value || 0)} 秒，24 kHz 单声道）`);
   } else {
     error.value = v.error?.message || "参考音频入库失败";
   }
@@ -151,7 +188,7 @@ async function onDomDrop(ev: DragEvent) {
 
 async function listenPreview() {
   if (engine.value === "mimo" && (!hasKey.value || !refName.value || !consent.value)) {
-    ElMessage.warning("MiMo 试听需要先保存 Key、上传参考音频并勾选授权");
+    notify.warning("MiMo 试听需要先保存 Key、上传参考音频并勾选授权");
     return;
   }
   previewing.value = true;
@@ -159,9 +196,10 @@ async function listenPreview() {
   const v = await call<any>("voice_preview", { projectId: props.project.project_id });
   if (v.ok) {
     previewText.value = v.text;
-    previewUrl.value = v.path_abs;
+    // Tauri 的 audio 元素不能直接读取磁盘绝对路径，必须走 asset 协议。
+    previewUrl.value = assetUrl(v.path_abs);
   } else {
-    ElMessage.error(v.error?.message || "试听失败");
+    notify.error(v.error?.message || "试听失败");
   }
   previewing.value = false;
 }
@@ -172,7 +210,7 @@ async function toggleConsent(value: boolean) {
     consent.value = v.granted;
     wizard.consent = !!v.granted;
   } else {
-    ElMessage.error(v.error?.message || "保存授权状态失败");
+    notify.error(v.error?.message || "保存授权状态失败");
   }
 }
 </script>
@@ -188,59 +226,113 @@ async function toggleConsent(value: boolean) {
         <el-radio-button value="edge">Edge 朗读（免 Key）</el-radio-button>
       </el-radio-group>
       <p class="hint voice-hint">
-        MiMo 用你的参考音频克隆音色；Edge 使用微软预置音色，不需要 Key 和声音授权。
+        「克隆音色」就是用你上传的一段参考录音，复制出听起来像你本人的声音，再用它朗读全篇讲稿。
+        不想录音的话，也可以改用 Edge 的预置播音音色。
+      </p>
+      <p class="privacy-note">
+        <template v-if="engine === 'mimo'">
+          生成时，逐页讲稿与参考音频会发送给小米 MiMo；课件和出镜视频不会上传。
+        </template>
+        <template v-else>
+          生成时，逐页讲稿会发送给微软 Edge 朗读服务；课件和出镜视频不会上传。
+        </template>
       </p>
     </section>
 
-    <template v-if="engine === 'mimo'">
-      <el-alert
-        v-if="!hasKey"
-        type="warning"
-        show-icon
-        :closable="false"
-        title="还没有 MiMo API Key"
-        class="banner"
-      >
-        <div class="guide">
-          <span>首次使用请先填写 Key：在 MiMo 控制台创建 API Key，粘贴到下方保存，再上传参考音频并勾选授权。</span>
-          <div class="guide-actions">
-            <el-button size="small" type="primary" @click="focusKeyInput">去填写 Key</el-button>
-            <el-button size="small" plain @click="setEngine('edge')">
-              改用 Edge 朗读（无需 Key）
-            </el-button>
-          </div>
-        </div>
-      </el-alert>
-      <el-alert
-        v-else
-        type="success"
-        show-icon
-        :closable="false"
-        title="已配置 MiMo API Key：将用你的音色克隆逐页配音"
-        class="banner"
-      />
+    <!-- 生成前检查：把“还差什么”提到页面上方，用户不用滚到底才知道 -->
+    <section class="card check-card">
+      <div class="check-head">
+        <h3>生成前检查</h3>
+        <span v-if="engine === 'mimo'" class="check-badge" :class="{ done: remaining === 0 }">
+          {{ 3 - remaining }} / 3
+        </span>
+      </div>
 
+      <ul v-if="engine === 'mimo'" class="check-list">
+        <li v-for="c in mimoChecks" :key="c.key" :class="{ done: c.done }">
+          <span class="check-icon" aria-hidden="true">
+            <svg v-if="c.done" viewBox="0 0 16 16">
+              <path
+                d="M3.5 8.5l3 3 6-7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.9"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <span class="check-body">
+            <strong>{{ c.label }}</strong>
+            <span>{{ c.desc }}</span>
+          </span>
+          <span class="check-state">{{ c.done ? "已完成" : "待完成" }}</span>
+        </li>
+      </ul>
+
+      <p v-if="engine === 'mimo'" class="check-sum" :class="{ done: remaining === 0 }">
+        {{ remaining === 0 ? "3 项已完成，可以继续" : `还差 ${remaining} 项，生成前需要补齐` }}
+      </p>
+      <p v-else class="check-sum done">Edge 朗读无需 Key 和声音授权，可直接继续</p>
+    </section>
+
+    <template v-if="engine === 'mimo'">
       <section class="card">
         <h3>MiMo API Key</h3>
-        <p class="hint">声音克隆使用小米 MiMo 接口。Key 只存入系统凭据存储，不落项目文件、不进日志。</p>
-        <div class="key-row">
-          <el-input
-            ref="keyInputRef"
-            v-model="keyInput"
-            type="password"
-            show-password
-            placeholder="粘贴 MiMo API Key"
-            :disabled="hasKey"
-          />
-          <el-button type="primary" :loading="savingKey" :disabled="hasKey" @click="saveKey">
-            {{ hasKey ? "已保存" : "保存 Key" }}
-          </el-button>
+        <p class="hint">
+          声音克隆调用小米 MiMo 接口。Key 只存入系统凭据存储，不写进项目文件，也不会出现在日志里。
+        </p>
+
+        <!-- 已保存：只读状态 + 更换入口，避免填错后无法修正 -->
+        <div v-if="hasKey && !editingKey" class="key-status">
+          <span class="key-ok" aria-hidden="true">
+            <svg viewBox="0 0 16 16">
+              <path
+                d="M3.5 8.5l3 3 6-7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.9"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <span class="key-status-text">API Key 已保存到系统凭据存储</span>
+          <el-button text type="primary" size="small" @click="startEditKey">更换 Key</el-button>
         </div>
+
+        <template v-else>
+          <p v-if="editingKey" class="hint key-edit-note">
+            粘贴新的 Key 后点「保存新 Key」；保存成功才会替换旧 Key，点「取消」则保持原样。
+          </p>
+          <div class="key-row">
+            <el-input
+              ref="keyInputRef"
+              v-model="keyInput"
+              type="password"
+              show-password
+              placeholder="粘贴 MiMo API Key"
+              @keyup.enter="saveKey"
+            />
+            <el-button type="primary" :loading="savingKey" @click="saveKey">
+              {{ editingKey ? "保存新 Key" : "保存 Key" }}
+            </el-button>
+            <el-button v-if="editingKey" :disabled="savingKey" @click="cancelEditKey">取消</el-button>
+          </div>
+          <p v-if="!hasKey" class="hint key-skip">
+            还没有 Key？
+            <el-button text type="primary" size="small" @click="setEngine('edge')">
+              改用 Edge 朗读（无需 Key）
+            </el-button>
+          </p>
+        </template>
       </section>
 
       <section class="card">
         <h3>参考音频</h3>
-        <p class="hint">建议 10–30 秒本人清晰说话（实测 6 秒可用）。收 mp3 / wav / m4a，入库自动转 24 kHz 单声道。</p>
+        <p class="hint">
+          建议 10–30 秒本人清晰说话（实测 6 秒可用）。支持 mp3 / wav / m4a，入库自动转 24 kHz 单声道。
+        </p>
         <div
           class="ref-drop"
           :class="{ over: dragOver, done: !!refName }"
@@ -308,8 +400,12 @@ async function toggleConsent(value: boolean) {
     </template>
 
     <div class="footer-row">
-      <span class="hint">{{ footerHint }}</span>
-      <el-button type="primary" @click="emit('next')">下一步：出镜视频</el-button>
+      <span class="footer-hint" :class="{ done: engine === 'mimo' && remaining === 0 }">
+        {{ footerHint }}
+      </span>
+      <el-button type="primary" :disabled="engineSaving" @click="emit('next')">
+        下一步：出镜视频
+      </el-button>
     </div>
   </div>
 </template>
@@ -320,81 +416,257 @@ async function toggleConsent(value: boolean) {
   flex-direction: column;
   gap: 14px;
   max-width: 860px;
-}
-.banner {
-  margin-bottom: 0;
+  padding-bottom: 4px;
 }
 .card {
-  background: #fff;
-  border: 1px solid #e4e7ed;
-  border-radius: 8px;
+  background: var(--cc-surface, #fff);
+  border: 1px solid var(--cc-border, #e5eaf2);
+  border-radius: 10px;
   padding: 14px 18px;
 }
 .card h3 {
   margin: 0 0 6px;
   font-size: 15px;
+  color: var(--cc-text, #1f2633);
 }
 .hint {
-  color: #909399;
+  color: var(--cc-muted, #5f6b7d);
   font-size: 13px;
+  line-height: 1.6;
   margin: 0 0 10px;
 }
 .voice-hint {
   margin: 10px 0 0;
 }
-.guide {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  color: #606266;
-  font-size: 13px;
-}
-.guide-actions {
-  display: flex;
-  gap: 8px;
+.privacy-note {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--cc-border);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--cc-faint);
 }
 .edge-note {
   margin: 10px 0 0;
 }
+
+/* ---------- 生成前检查 ---------- */
+.check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.check-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cc-muted, #5f6b7d);
+  background: #f1f4f9;
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.check-badge.done {
+  color: #1f7a3f;
+  background: #eaf7ef;
+}
+.check-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.check-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--cc-border, #e5eaf2);
+  border-radius: 8px;
+  background: #fbfcfe;
+}
+.check-list li.done {
+  background: #f7fcf9;
+  border-color: #d9efe1;
+}
+.check-icon {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1.5px solid #c3cbd9;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+.check-list li.done .check-icon {
+  border-color: #1f9d55;
+  background: #1f9d55;
+}
+.check-icon svg {
+  width: 12px;
+  height: 12px;
+}
+.check-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.check-body strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cc-text, #1f2633);
+}
+.check-body span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cc-muted, #5f6b7d);
+}
+.check-state {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--cc-faint, #8a94a6);
+}
+.check-list li.done .check-state {
+  color: #1f7a3f;
+}
+.check-sum {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: #9a6a1b;
+}
+.check-sum.done {
+  color: #1f7a3f;
+}
+
+/* ---------- API Key ---------- */
+.key-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid #d9efe1;
+  background: #f7fcf9;
+  border-radius: 8px;
+}
+.key-ok {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #1f9d55;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.key-ok svg {
+  width: 12px;
+  height: 12px;
+}
+.key-status-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--cc-text, #1f2633);
+}
 .key-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
+.key-row :deep(.el-input) {
+  flex: 1;
+  min-width: 220px;
+}
+.key-edit-note {
+  margin-bottom: 8px;
+}
+.key-skip {
+  margin: 8px 0 0;
+}
+.key-skip :deep(.el-button) {
+  height: auto;
+  padding: 0;
+  vertical-align: baseline;
+}
+
+/* ---------- 参考音频 ---------- */
 .ref-drop {
-  border: 2px dashed #c0c4cc;
+  border: 2px dashed var(--cc-border-strong, #d6dde9);
   border-radius: 8px;
   padding: 22px 16px;
   text-align: center;
-  color: #909399;
+  color: var(--cc-faint, #8a94a6);
+  font-size: 13px;
   transition: border-color 0.15s, background 0.15s;
 }
 .ref-drop.over {
-  border-color: #409eff;
-  background: #ecf5ff;
+  border-color: var(--el-color-primary, #2b6de5);
+  background: #eef4fd;
 }
 .ref-drop.done {
   border-style: solid;
-  border-color: #67c23a;
-  color: #67c23a;
+  border-color: #1f9d55;
+  color: #1f7a3f;
+  background: #f7fcf9;
 }
 .preview-audio {
   margin-top: 12px;
 }
+.preview-audio audio {
+  width: 100%;
+  max-width: 420px;
+}
 .preview-text {
-  color: #606266;
+  color: var(--cc-muted, #5f6b7d);
   font-size: 13px;
   margin-bottom: 6px;
 }
 .consent-card {
-  border-color: #e6a23c;
-  background: #fdf6ec;
+  border-color: #f0d8ae;
+  background: #fdf9f2;
 }
+
+/* ---------- 底部常驻操作栏 ---------- */
 .footer-row {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 18px;
+  background: var(--cc-surface, #fff);
+  border: 1px solid var(--cc-border, #e5eaf2);
+  border-radius: 10px;
+  box-shadow: 0 -4px 14px rgba(31, 38, 51, 0.06);
 }
-.footer-row .hint {
-  margin: 0;
+.footer-hint {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--cc-muted, #5f6b7d);
+}
+.footer-hint.done {
+  color: #1f7a3f;
+}
+/* 贴住内容区底边：盖住常驻栏下方那一小条滚动内容，避免内容从栏底“漏”出来 */
+.footer-row::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -24px;
+  height: 24px;
+  background: var(--cc-bg, #f4f6fa);
+}
+.footer-row :deep(.el-button) {
+  flex-shrink: 0;
 }
 </style>
