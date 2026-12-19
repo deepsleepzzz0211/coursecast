@@ -36,7 +36,16 @@ pub fn voice_configure_impl(
     edge_voice: Option<cc_core::EdgeVoice>,
 ) -> Result<Value> {
     cc_core::command::voice::configure(
-        data_dir, project_id, api_key, audio_path, None, engine, edge_voice,
+        data_dir,
+        project_id,
+        api_key,
+        audio_path,
+        None,
+        cc_core::command::voice::PreferencePatch {
+            engine,
+            edge_voice,
+            ..Default::default()
+        },
     )
 }
 

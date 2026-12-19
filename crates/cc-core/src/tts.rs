@@ -38,8 +38,9 @@ pub struct TtsRequest {
 pub trait TtsEngine: Send + Sync {
     /// Engine identifier used in fingerprints and tool_version, e.g. "fake", "mimo".
     fn name(&self) -> &'static str;
-    /// Model identifier, e.g. "fake-sine-24k", "mimo-v2.5-tts-voiceclone".
-    fn model(&self) -> &'static str;
+    /// Model identifier, e.g. "fake-sine-24k", "mimo-v2.5-tts-voiceclone". Engines with
+    /// dynamic identities (voice/mode/language) return a composed string.
+    fn model(&self) -> String;
     /// Synthesize one page. Must not touch the caller's artifact paths; the caller owns
     /// artifact storage so failed attempts never leave partial files behind (the SAPI
     /// engine's own private temp file is the one sanctioned exception).
@@ -104,8 +105,8 @@ impl TtsEngine for FakeTtsEngine {
         "fake"
     }
 
-    fn model(&self) -> &'static str {
-        "fake-sine-24k"
+    fn model(&self) -> String {
+        "fake-sine-24k".to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
@@ -259,6 +260,8 @@ impl Default for SynthesisOptions {
 pub enum TtsEngineKind {
     /// Offline deterministic engine (tests and the default AI-tooling path).
     Fake,
+    /// Local ZONOS3-Mini, the new-project default.
+    Zonos,
     /// MiMo voice clone, head of the real fallback chain.
     Mimo,
     /// Edge read-aloud, middle level of the real fallback chain.
@@ -269,8 +272,9 @@ pub enum TtsEngineKind {
 
 impl TtsEngineKind {
     /// Every engine a shell may request, in help-text order.
-    pub const ALL: [TtsEngineKind; 4] = [
+    pub const ALL: [TtsEngineKind; 5] = [
         TtsEngineKind::Fake,
+        TtsEngineKind::Zonos,
         TtsEngineKind::Mimo,
         TtsEngineKind::Edge,
         TtsEngineKind::Sapi,
@@ -280,6 +284,7 @@ impl TtsEngineKind {
     pub fn as_str(self) -> &'static str {
         match self {
             TtsEngineKind::Fake => "fake",
+            TtsEngineKind::Zonos => "zonos",
             TtsEngineKind::Mimo => "mimo",
             TtsEngineKind::Edge => "edge",
             TtsEngineKind::Sapi => "sapi",
@@ -293,11 +298,12 @@ impl std::str::FromStr for TtsEngineKind {
     fn from_str(name: &str) -> Result<Self> {
         match name {
             "fake" => Ok(TtsEngineKind::Fake),
+            "zonos" => Ok(TtsEngineKind::Zonos),
             "mimo" => Ok(TtsEngineKind::Mimo),
             "edge" => Ok(TtsEngineKind::Edge),
             "sapi" => Ok(TtsEngineKind::Sapi),
             other => Err(Error::InvalidArgument(format!(
-                "unknown tts engine `{other}`: expected `fake`, `mimo`, `edge` or `sapi`"
+                "unknown tts engine `{other}`: expected `fake`, `zonos`, `mimo`, `edge` or `sapi`"
             ))),
         }
     }
@@ -349,8 +355,13 @@ const REAL_REGISTRY: [TtsEngineKind; 3] = [
     TtsEngineKind::Sapi,
 ];
 
-fn build_engine(kind: TtsEngineKind, edge_voice: Option<EdgeVoice>) -> Result<Arc<dyn TtsEngine>> {
+fn build_engine(
+    kind: TtsEngineKind,
+    edge_voice: Option<EdgeVoice>,
+    zonos: crate::zonos::ZonosConfig,
+) -> Result<Arc<dyn TtsEngine>> {
     match kind {
+        TtsEngineKind::Zonos => Ok(Arc::new(crate::ZonosEngine::from_env(zonos)?)),
         TtsEngineKind::Mimo => Ok(Arc::new(crate::MimoEngine::from_credential_store()?)),
         TtsEngineKind::Edge => Ok(Arc::new(match edge_voice {
             Some(voice) => crate::EdgeEngine::with_voice(voice),
@@ -372,23 +383,49 @@ pub fn build_fallback_chain(preferred: TtsEngineKind) -> Result<FallbackChain> {
 /// An engine that cannot be constructed in this environment (no stored MiMo key) records
 /// a degradation event and is skipped, so a resolvable preference always ends at SAPI.
 ///
+/// ZONOS degrades only to offline SAPI (never online Edge).
+///
 /// `runtime::tts_chain` is the shell-facing entry point: it also honors the
 /// `CC_TTS_ENGINE=fake` test seam and the fake delay knob.
 pub fn build_fallback_chain_with_voice(
     preferred: TtsEngineKind,
     edge_voice: Option<EdgeVoice>,
 ) -> Result<FallbackChain> {
+    build_fallback_chain_with_zonos(preferred, edge_voice, crate::zonos::ZonosConfig::default())
+}
+
+/// Like `build_fallback_chain_with_voice`, with the project's ZONOS preference
+/// (mode/voice/language) applied when the chain starts at ZONOS.
+pub fn build_fallback_chain_with_zonos(
+    preferred: TtsEngineKind,
+    edge_voice: Option<EdgeVoice>,
+    zonos: crate::zonos::ZonosConfig,
+) -> Result<FallbackChain> {
     if preferred == TtsEngineKind::Fake {
         return Ok(FallbackChain::single(Arc::new(FakeTtsEngine::new())));
+    }
+    if preferred == TtsEngineKind::Zonos {
+        let mut engines: Vec<Arc<dyn TtsEngine>> = Vec::new();
+        let mut events = Vec::new();
+        match build_engine(TtsEngineKind::Zonos, edge_voice, zonos) {
+            Ok(engine) => engines.push(engine),
+            Err(err) => events.push(FallbackEvent {
+                from: TtsEngineKind::Zonos.as_str().to_string(),
+                to: TtsEngineKind::Sapi.as_str().to_string(),
+                reason: err.to_string(),
+            }),
+        }
+        engines.push(Arc::new(crate::SapiEngine::new()));
+        return Ok(FallbackChain { engines, events });
     }
     let start = REAL_REGISTRY
         .iter()
         .position(|kind| *kind == preferred)
-        .expect("every non-fake TtsEngineKind is in REAL_REGISTRY");
+        .expect("every non-fake/non-zonos TtsEngineKind is in REAL_REGISTRY");
     let mut engines = Vec::new();
     let mut events = Vec::new();
     for (i, kind) in REAL_REGISTRY.iter().enumerate().skip(start) {
-        match build_engine(*kind, edge_voice) {
+        match build_engine(*kind, edge_voice, zonos) {
             Ok(engine) => engines.push(engine),
             Err(err) => match REAL_REGISTRY.get(i + 1) {
                 Some(next) => events.push(FallbackEvent {

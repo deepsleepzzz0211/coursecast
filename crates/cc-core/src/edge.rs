@@ -434,8 +434,8 @@ impl TtsEngine for EdgeEngine {
         "edge"
     }
 
-    fn model(&self) -> &'static str {
-        self.voice.neural_name()
+    fn model(&self) -> String {
+        self.voice.neural_name().to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {

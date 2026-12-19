@@ -349,8 +349,8 @@ fn generate_reports_the_fallback_chain_degradation_as_the_ui_banner_source() {
         fn name(&self) -> &'static str {
             "mimo"
         }
-        fn model(&self) -> &'static str {
-            "mimo-v2.5-tts-voiceclone"
+        fn model(&self) -> String {
+            "mimo-v2.5-tts-voiceclone".to_string()
         }
         fn synthesize(&self, _: &cc_core::TtsRequest) -> cc_core::Result<Vec<u8>> {
             Err(Error::EngineFailure {
@@ -505,8 +505,8 @@ fn voice_preview_lands_the_fixed_sample_sentence() {
         fn name(&self) -> &'static str {
             "fail"
         }
-        fn model(&self) -> &'static str {
-            "fail-tts"
+        fn model(&self) -> String {
+            "fail-tts".to_string()
         }
         fn synthesize(&self, _: &cc_core::TtsRequest) -> cc_core::Result<Vec<u8>> {
             Err(Error::EngineFailure {

@@ -25,7 +25,7 @@ impl TtsEngine for CountingTts {
         self.inner.name()
     }
 
-    fn model(&self) -> &'static str {
+    fn model(&self) -> String {
         self.inner.model()
     }
 

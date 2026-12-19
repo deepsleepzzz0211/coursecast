@@ -333,6 +333,42 @@ fn mcp_tools_print_the_same_json_as_the_cli_subcommands() {
     assert_eq!(cli["tts"]["engine"], "edge");
     assert_eq!(cli["tts"]["edge_voice"], "yunxi");
 
+    // --- ZONOS preference switch ↔ voice_configure(engine=zonos, mode/language/voice) ---
+    let cli = cli_json(
+        &cli_data,
+        &[
+            "voice_configure",
+            "--json",
+            "--project",
+            &cli_id,
+            "--engine",
+            "zonos",
+            "--zonos-mode",
+            "preset",
+            "--zonos-language",
+            "en",
+            "--zonos-voice",
+            "imogen",
+        ],
+        &cli_env,
+    );
+    let via_mcp = mcp.tool(
+        "voice_configure",
+        json!({
+            "project_id": mcp_id,
+            "engine": "zonos",
+            "zonos_mode": "preset",
+            "zonos_language": "en",
+            "zonos_voice": "imogen"
+        }),
+    );
+    assert_same_shape("voice_configure(zonos)", &cli, &via_mcp);
+    assert_eq!(cli["tts"], via_mcp["tts"]);
+    assert_eq!(cli["tts"]["engine"], "zonos");
+    assert_eq!(cli["tts"]["zonos_mode"], "preset");
+    assert_eq!(cli["tts"]["zonos_voice"], "imogen");
+    assert_eq!(cli["tts"]["zonos_language"], "en");
+
     // --- render ↔ render (card branch: person.mp4 present, no matte) ---
     fs::copy(
         fx.assets.join("person.mp4"),

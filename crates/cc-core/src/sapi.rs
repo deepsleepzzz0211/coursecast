@@ -137,8 +137,8 @@ impl TtsEngine for SapiEngine {
         "sapi"
     }
 
-    fn model(&self) -> &'static str {
-        "system-speech"
+    fn model(&self) -> String {
+        "system-speech".to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {

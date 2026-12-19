@@ -24,6 +24,7 @@ pub mod timeline;
 pub mod tts;
 pub mod voice;
 pub mod wav;
+pub mod zonos;
 
 pub use cleanup::{clean_artifacts, CleanReport, CLEAN_STAGES};
 pub use consent::{
@@ -50,7 +51,8 @@ pub use slide::{
 pub use state::{is_legal_edge, FailedInfo, Stage, EDGES};
 pub use status::{compute_status, InputStatus, StatusReport};
 pub use tts::{
-    build_fallback_chain, build_fallback_chain_with_voice, synthesize_pages,
-    synthesize_pages_locked, FakeTtsEngine, FallbackChain, PageArtifact, PageFailure,
-    SynthesisOptions, SynthesisReport, TtsEngine, TtsEngineKind, TtsRequest,
+    build_fallback_chain, build_fallback_chain_with_voice, build_fallback_chain_with_zonos,
+    synthesize_pages, synthesize_pages_locked, FakeTtsEngine, FallbackChain, PageArtifact,
+    PageFailure, SynthesisOptions, SynthesisReport, TtsEngine, TtsEngineKind, TtsRequest,
 };
+pub use zonos::{ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice};

@@ -3,7 +3,7 @@
 
 use cc_core::{
     create_project, load_project, project_dir, save_project, EdgeVoice, OutputArtifact, Project,
-    Stage, StageRecord, TtsPreference, VoiceEngine,
+    Stage, StageRecord, TtsPreference, VoiceEngine, ZonosLanguage, ZonosMode, ZonosVoice,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -92,8 +92,42 @@ fn older_project_json_without_tts_defaults_to_mimo() {
         TtsPreference {
             engine: VoiceEngine::Mimo,
             edge_voice: EdgeVoice::Xiaoxiao,
+            zonos_mode: ZonosMode::Preset,
+            zonos_voice: ZonosVoice::Meilin,
+            zonos_language: ZonosLanguage::Zh,
         }
     );
+}
+
+#[test]
+fn created_project_writes_zonos_defaults_and_older_explicit_engine_is_not_migrated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let created = create_project(tmp.path(), "新项目默认", None).unwrap();
+    let raw: Value =
+        serde_json::from_str(&fs::read_to_string(created.dir.join("project.json")).unwrap())
+            .unwrap();
+    assert_eq!(raw["tts"]["engine"], "zonos");
+    assert_eq!(raw["tts"]["zonos_mode"], "preset");
+    assert_eq!(raw["tts"]["zonos_voice"], "meilin");
+    assert_eq!(raw["tts"]["zonos_language"], "zh");
+
+    // Legacy project with an explicit engine and no ZONOS fields keeps Edge.
+    let dir = project_dir(tmp.path(), "legacy01");
+    fs::create_dir_all(&dir).unwrap();
+    let legacy = r#"{
+        "schema_version": 1,
+        "project_id": "legacy01",
+        "name": "旧项目",
+        "resolution": "1920x1080",
+        "created_at": "2026-10-24T00:00:00Z",
+        "stage": "created",
+        "tts": { "engine": "edge", "edge_voice": "yunxi" }
+    }"#;
+    fs::write(dir.join("project.json"), legacy).unwrap();
+    let (loaded, _) = load_project(tmp.path(), "legacy01").unwrap();
+    assert_eq!(loaded.tts.engine, VoiceEngine::Edge);
+    assert_eq!(loaded.tts.edge_voice, EdgeVoice::Yunxi);
+    assert_eq!(loaded.tts.zonos_mode, ZonosMode::Preset);
 }
 
 #[test]

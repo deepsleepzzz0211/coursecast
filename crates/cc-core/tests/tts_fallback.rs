@@ -73,8 +73,8 @@ impl TtsEngine for StubEngine {
         self.name
     }
 
-    fn model(&self) -> &'static str {
-        "stub-model"
+    fn model(&self) -> String {
+        "stub-model".to_string()
     }
 
     fn synthesize(&self, _request: &TtsRequest) -> cc_core::Result<Vec<u8>> {

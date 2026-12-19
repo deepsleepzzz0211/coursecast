@@ -5,7 +5,11 @@
 use crate::edge::EdgeVoice;
 use crate::error::Result;
 use crate::matte::{MatteEngine, RvmEngine, DEFAULT_MODEL_REL};
-use crate::tts::{build_fallback_chain_with_voice, FakeTtsEngine, FallbackChain, TtsEngineKind};
+use crate::tts::{
+    build_fallback_chain_with_voice, build_fallback_chain_with_zonos, FakeTtsEngine, FallbackChain,
+    TtsEngineKind,
+};
+use crate::zonos::ZonosConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,9 +110,22 @@ pub fn tts_chain_with_voice(
     preference: TtsEngineKind,
     edge_voice: Option<EdgeVoice>,
 ) -> Result<FallbackChain> {
+    tts_chain_with_zonos(preference, edge_voice, ZonosConfig::default())
+}
+
+/// Build the TTS chain with the project's Edge and ZONOS preferences. The fake test
+/// seam overrides every real preference.
+pub fn tts_chain_with_zonos(
+    preference: TtsEngineKind,
+    edge_voice: Option<EdgeVoice>,
+    zonos: ZonosConfig,
+) -> Result<FallbackChain> {
     if std::env::var("CC_TTS_ENGINE").as_deref() == Ok("fake") || preference == TtsEngineKind::Fake
     {
         return Ok(FallbackChain::single(Arc::new(fake_tts_engine())));
+    }
+    if preference == TtsEngineKind::Zonos {
+        return build_fallback_chain_with_zonos(preference, edge_voice, zonos);
     }
     build_fallback_chain_with_voice(preference, edge_voice)
 }

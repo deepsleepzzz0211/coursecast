@@ -131,8 +131,8 @@ impl TtsEngine for MimoEngine {
         "mimo"
     }
 
-    fn model(&self) -> &'static str {
-        MIMO_MODEL
+    fn model(&self) -> String {
+        MIMO_MODEL.to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {

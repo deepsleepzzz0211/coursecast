@@ -35,9 +35,10 @@ struct FingerprintInput<'a> {
 }
 
 fn page_fingerprint(engine: &dyn TtsEngine, request: &TtsRequest, ref_hash: &str) -> String {
+    let model = engine.model();
     let input = FingerprintInput {
         engine: engine.name(),
-        model: engine.model(),
+        model: &model,
         text: &request.text,
         reference_audio_sha256: ref_hash,
         style: request.style.as_deref(),
@@ -547,8 +548,8 @@ mod tests {
             "flaky"
         }
 
-        fn model(&self) -> &'static str {
-            "flaky-once"
+        fn model(&self) -> String {
+            "flaky-once".to_string()
         }
 
         fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {

@@ -84,8 +84,9 @@ enum Cmd {
         /// Page subset to synthesize, e.g. `3`, `1-5` or `1-3,7` (default: all pages)
         #[arg(long)]
         pages: Option<String>,
-        /// TTS engine: `fake` (offline default), `mimo` (voiceclone with fallback
-        /// chain), `edge` (Edge read-aloud, voice via CC_EDGE_VOICE=xiaoxiao|yunxi)
+        /// TTS engine: `fake` (offline default), `zonos` (local ZONOS3-Mini, using
+        /// the project's mode/voice/language preference), `mimo` (voiceclone with
+        /// fallback chain), `edge` (Edge read-aloud, voice via CC_EDGE_VOICE=xiaoxiao|yunxi)
         /// or `sapi` (Windows system speech)
         #[arg(long)]
         engine: Option<String>,
@@ -105,12 +106,23 @@ enum Cmd {
         /// MiMo API key to store in the OS credential store
         #[arg(long)]
         api_key: Option<String>,
-        /// Voice preference: `mimo` (clone) or `edge` (preset voice)
+        /// Voice preference: `zonos` (local ZONOS3-Mini), `mimo` (clone) or `edge`
+        /// (preset voice)
         #[arg(long)]
         engine: Option<String>,
         /// Edge voice preset: `xiaoxiao` (default) or `yunxi`
         #[arg(long)]
         edge_voice: Option<String>,
+        /// ZONOS mode: `preset` (default) or `clone`
+        #[arg(long)]
+        zonos_mode: Option<String>,
+        /// ZONOS preset voice: meilin, haoran, cillian, imogen, jett, morgana,
+        /// rupert, sakura, savannah, thaddeus, willow or wyatt
+        #[arg(long)]
+        zonos_voice: Option<String>,
+        /// ZONOS language: `zh` (default) or `en`
+        #[arg(long)]
+        zonos_language: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -691,6 +703,9 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             api_key,
             engine,
             edge_voice,
+            zonos_mode,
+            zonos_voice,
+            zonos_language,
             json,
         } => {
             let engine = engine
@@ -701,14 +716,31 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 .as_deref()
                 .map(cc_core::EdgeVoice::parse)
                 .transpose()?;
+            let zonos_mode = zonos_mode
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosMode>)
+                .transpose()?;
+            let zonos_voice = zonos_voice
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosVoice>)
+                .transpose()?;
+            let zonos_language = zonos_language
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosLanguage>)
+                .transpose()?;
             let value = cc_core::command::voice::configure(
                 &data_dir(cli),
                 project,
                 api_key.as_deref(),
                 audio.as_deref(),
                 None,
-                engine,
-                edge_voice,
+                cc_core::command::voice::PreferencePatch {
+                    engine,
+                    edge_voice,
+                    zonos_mode,
+                    zonos_voice,
+                    zonos_language,
+                },
             )?;
             Ok(output(&value, (*json).into(), || {
                 let mut line = "voice_configure:".to_string();
@@ -724,11 +756,22 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 if value["api_key_stored"].as_bool().unwrap_or(false) {
                     line.push_str(" api_key=stored");
                 }
-                line.push_str(&format!(
-                    " tts={}/{}",
-                    value["tts"]["engine"].as_str().unwrap_or_default(),
-                    value["tts"]["edge_voice"].as_str().unwrap_or_default()
-                ));
+                let engine_name = value["tts"]["engine"].as_str().unwrap_or_default();
+                if engine_name == "zonos" {
+                    line.push_str(&format!(
+                        " tts={}/{}/{}/{}",
+                        engine_name,
+                        value["tts"]["zonos_mode"].as_str().unwrap_or_default(),
+                        value["tts"]["zonos_voice"].as_str().unwrap_or_default(),
+                        value["tts"]["zonos_language"].as_str().unwrap_or_default()
+                    ));
+                } else {
+                    line.push_str(&format!(
+                        " tts={}/{}",
+                        engine_name,
+                        value["tts"]["edge_voice"].as_str().unwrap_or_default()
+                    ));
+                }
                 line
             }))
         }

@@ -15,6 +15,7 @@ use crate::tts::{
     TtsEngineKind, TtsRequest,
 };
 use crate::voice::configure_reference_audio;
+use crate::zonos::{ZonosLanguage, ZonosMode, ZonosVoice};
 use crate::{load_project, ProjectLock};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub const SAMPLE_TEXT: &str = "大家好，欢迎来到我的课程，这就是�
 pub const VOICE_PREVIEW_WAV: &str = "work/voice_preview.wav";
 
 /// Build the chain for `preference` and synthesize through the shared command path.
+/// An explicit `zonos` preference takes its mode/voice/language from the project's
+/// persisted `tts` preference.
 pub fn synthesize(
     data_dir: &std::path::Path,
     project_id: &str,
@@ -33,7 +36,16 @@ pub fn synthesize(
     pages: Option<&str>,
     options: &SynthesisOptions,
 ) -> Result<SynthesisReport> {
-    let chain = runtime::tts_chain(preference)?;
+    let chain = if preference == TtsEngineKind::Zonos {
+        let (project, _) = load_project(data_dir, project_id)?;
+        runtime::tts_chain_with_zonos(
+            preference,
+            Some(project.tts.edge_voice),
+            project.tts.zonos_config(),
+        )?
+    } else {
+        runtime::tts_chain(preference)?
+    };
     synthesize_with_chain(data_dir, project_id, &chain, pages, options)
 }
 
@@ -112,44 +124,68 @@ fn tts_json(preference: &TtsPreference) -> Value {
     json!({
         "engine": preference.engine,
         "edge_voice": preference.edge_voice,
+        "zonos_mode": preference.zonos_mode,
+        "zonos_voice": preference.zonos_voice,
+        "zonos_language": preference.zonos_language,
     })
 }
 
-/// Build the fallback chain from the project's persisted voice preference (MiMo clone
-/// or Edge preset). App generate/preview use this; CLI/MCP explicit `engine` overrides
-/// still go through `runtime::tts_chain`.
+/// Voice-preference overrides accepted by `voice_configure` (each shell parses its own
+/// arguments into this patch; the command layer owns validation and persistence).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreferencePatch {
+    pub engine: Option<TtsEngineKind>,
+    pub edge_voice: Option<EdgeVoice>,
+    pub zonos_mode: Option<ZonosMode>,
+    pub zonos_voice: Option<ZonosVoice>,
+    pub zonos_language: Option<ZonosLanguage>,
+}
+
+impl PreferencePatch {
+    fn any(&self) -> bool {
+        self.engine.is_some()
+            || self.edge_voice.is_some()
+            || self.zonos_mode.is_some()
+            || self.zonos_voice.is_some()
+            || self.zonos_language.is_some()
+    }
+}
+
+/// Build the fallback chain from the project's persisted voice preference (ZONOS,
+/// MiMo clone or Edge preset). App generate/preview use this; CLI/MCP explicit
+/// `engine` overrides still go through `runtime::tts_chain`.
 pub fn chain_for_project(data_dir: &Path, project_id: &str) -> Result<FallbackChain> {
     let (project, _) = load_project(data_dir, project_id)?;
     let kind = match project.tts.engine {
+        VoiceEngine::Zonos => TtsEngineKind::Zonos,
         VoiceEngine::Mimo => TtsEngineKind::Mimo,
         VoiceEngine::Edge => TtsEngineKind::Edge,
     };
-    runtime::tts_chain_with_voice(kind, Some(project.tts.edge_voice))
+    runtime::tts_chain_with_zonos(
+        kind,
+        Some(project.tts.edge_voice),
+        project.tts.zonos_config(),
+    )
 }
 
 /// Configure the voice: ingest reference audio, store the API key, record the consent
-/// acknowledgement, and/or persist the MiMo-vs-Edge preference. At least one action is
-/// required.
+/// acknowledgement, and/or persist the voice preference (engine plus Edge/ZONOS
+/// options). At least one action is required.
 pub fn configure(
     data_dir: &Path,
     project_id: &str,
     api_key: Option<&str>,
     audio_path: Option<&str>,
     consent: Option<ConsentDecision>,
-    engine: Option<TtsEngineKind>,
-    edge_voice: Option<EdgeVoice>,
+    preference: PreferencePatch,
 ) -> Result<Value> {
-    let preference = match engine {
+    let engine = match preference.engine {
+        Some(TtsEngineKind::Zonos) => Some(VoiceEngine::Zonos),
         Some(TtsEngineKind::Mimo) => Some(VoiceEngine::Mimo),
         Some(TtsEngineKind::Edge) => Some(VoiceEngine::Edge),
         Some(TtsEngineKind::Fake | TtsEngineKind::Sapi) | None => None,
     };
-    if api_key.is_none()
-        && audio_path.is_none()
-        && consent.is_none()
-        && preference.is_none()
-        && edge_voice.is_none()
-    {
+    if api_key.is_none() && audio_path.is_none() && consent.is_none() && !preference.any() {
         return Err(Error::InvalidArgument(
             "voice_configure 需要参考音频、API Key、consent 或配音方式至少其一".into(),
         ));
@@ -168,19 +204,41 @@ pub fn configure(
         crate::credentials::store_api_key(k)?;
         api_key_stored = true;
     }
-    if consent.is_some() || preference.is_some() || edge_voice.is_some() {
+    if consent.is_some() || preference.any() {
         let _lock = ProjectLock::acquire(&dir)?;
         if let Some(c) = consent {
             set_voice_consent(&dir, c)?;
         }
         let mut preference_changed = false;
-        if let Some(engine) = preference {
+        if let Some(engine) = engine {
             project.tts.engine = engine;
             preference_changed = true;
         }
-        if let Some(voice) = edge_voice {
+        if let Some(voice) = preference.edge_voice {
             project.tts.edge_voice = voice;
             preference_changed = true;
+        }
+        if let Some(mode) = preference.zonos_mode {
+            project.tts.zonos_mode = mode;
+            preference_changed = true;
+        }
+        if let Some(language) = preference.zonos_language {
+            project.tts.zonos_language = language;
+            preference_changed = true;
+            // A language-only switch lands on that language's default voice; an
+            // explicit voice in the same call wins below.
+            if preference.zonos_voice.is_none() {
+                project.tts.zonos_voice = language.default_voice();
+            }
+        }
+        if let Some(voice) = preference.zonos_voice {
+            project.tts.zonos_voice = voice;
+            preference_changed = true;
+            // A voice-only switch follows the voice's language; an explicit language in
+            // the same call wins above.
+            if preference.zonos_language.is_none() {
+                project.tts.zonos_language = voice.language();
+            }
         }
         if preference_changed {
             save_project(&project, &dir)?;
@@ -193,7 +251,7 @@ pub fn configure(
         "api_key_stored": api_key_stored,
         "consent": voice_consent_granted(&dir),
         "tts": tts_json(&project.tts),
-        "next": next_for_engine(engine),
+        "next": next_for_engine(preference.engine),
     }))
 }
 
@@ -342,8 +400,11 @@ mod tests {
             None,
             None,
             None,
-            Some(TtsEngineKind::Edge),
-            Some(EdgeVoice::Yunxi),
+            PreferencePatch {
+                engine: Some(TtsEngineKind::Edge),
+                edge_voice: Some(EdgeVoice::Yunxi),
+                ..PreferencePatch::default()
+            },
         )
         .unwrap();
         assert_eq!(v["tts"]["engine"], "edge");
@@ -362,7 +423,15 @@ mod tests {
     fn configure_requires_at_least_one_action() {
         let tmp = TempDir::new().unwrap();
         let id = project(&tmp);
-        let err = configure(tmp.path(), &id, None, None, None, None, None).unwrap_err();
+        let err = configure(
+            tmp.path(),
+            &id,
+            None,
+            None,
+            None,
+            PreferencePatch::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "invalid_argument");
     }
 
@@ -376,8 +445,11 @@ mod tests {
             None,
             None,
             None,
-            Some(TtsEngineKind::Edge),
-            Some(EdgeVoice::Xiaoxiao),
+            PreferencePatch {
+                engine: Some(TtsEngineKind::Edge),
+                edge_voice: Some(EdgeVoice::Xiaoxiao),
+                ..PreferencePatch::default()
+            },
         )
         .unwrap();
         configure(
@@ -386,12 +458,72 @@ mod tests {
             None,
             None,
             None,
-            None,
-            Some(EdgeVoice::Yunxi),
+            PreferencePatch {
+                edge_voice: Some(EdgeVoice::Yunxi),
+                ..PreferencePatch::default()
+            },
         )
         .unwrap();
         let (saved, _) = load_project(tmp.path(), &id).unwrap();
         assert_eq!(saved.tts.engine, VoiceEngine::Edge);
         assert_eq!(saved.tts.edge_voice, EdgeVoice::Yunxi);
+    }
+
+    #[test]
+    fn new_project_defaults_to_zonos_preset_meilin() {
+        let tmp = TempDir::new().unwrap();
+        let id = project(&tmp);
+        let (saved, _) = load_project(tmp.path(), &id).unwrap();
+        assert_eq!(saved.tts.engine, VoiceEngine::Zonos);
+        assert_eq!(saved.tts.zonos_mode, ZonosMode::Preset);
+        assert_eq!(saved.tts.zonos_voice, ZonosVoice::Meilin);
+        assert_eq!(saved.tts.zonos_language, ZonosLanguage::Zh);
+    }
+
+    #[test]
+    fn configure_persists_zonos_preference_and_language_default_voice() {
+        let tmp = TempDir::new().unwrap();
+        let id = project(&tmp);
+        let v = configure(
+            tmp.path(),
+            &id,
+            None,
+            None,
+            None,
+            PreferencePatch {
+                engine: Some(TtsEngineKind::Zonos),
+                zonos_language: Some(ZonosLanguage::En),
+                ..PreferencePatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v["tts"]["engine"], "zonos");
+        assert_eq!(v["tts"]["zonos_mode"], "preset");
+        assert_eq!(v["tts"]["zonos_language"], "en");
+        assert_eq!(
+            v["tts"]["zonos_voice"], "imogen",
+            "switching language without an explicit voice picks that language's default"
+        );
+
+        let mut patch = PreferencePatch {
+            zonos_voice: Some(ZonosVoice::Haoran),
+            ..PreferencePatch::default()
+        };
+        let v = configure(tmp.path(), &id, None, None, None, patch).unwrap();
+        assert_eq!(v["tts"]["zonos_voice"], "haoran");
+        assert_eq!(v["tts"]["zonos_language"], "zh");
+
+        patch = PreferencePatch {
+            zonos_mode: Some(ZonosMode::Clone),
+            ..PreferencePatch::default()
+        };
+        let v = configure(tmp.path(), &id, None, None, None, patch).unwrap();
+        assert_eq!(v["tts"]["zonos_mode"], "clone");
+        assert_eq!(v["tts"]["zonos_voice"], "haoran");
+
+        let (saved, _) = load_project(tmp.path(), &id).unwrap();
+        assert_eq!(saved.tts.zonos_mode, ZonosMode::Clone);
+        assert_eq!(saved.tts.zonos_voice, ZonosVoice::Haoran);
+        assert_eq!(saved.tts.zonos_language, ZonosLanguage::Zh);
     }
 }
