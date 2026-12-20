@@ -565,6 +565,7 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
 
     let _env = lock_env();
     std::env::set_var("CC_ZONOS_BASE_URL", server.uri());
+    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
     let result = voice::synthesize(
         tmp.path(),
         &id,
@@ -573,6 +574,7 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
         &SynthesisOptions::default(),
     );
     std::env::remove_var("CC_ZONOS_BASE_URL");
+    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
     drop(_env);
     let report = result.unwrap();
     assert_eq!(report.generated, vec![1]);
@@ -751,6 +753,7 @@ fn zonos_preview_uses_the_project_language_sample_sentence() {
     let mock = start_sync_wav_mock();
     let _env = lock_env();
     std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
+    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
 
     // default project preference: ZONOS preset zh -> Chinese sample
     let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
@@ -799,6 +802,7 @@ fn zonos_preview_uses_the_project_language_sample_sentence() {
         ZonosVoice::Imogen.default_id()
     );
     std::env::remove_var("CC_ZONOS_BASE_URL");
+    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
 }
 
 #[test]
@@ -814,6 +818,7 @@ fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
     let mock = start_sync_wav_mock();
     let _env = lock_env();
     std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
+    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
 
     // without consent: shared synthesis command and preview both refuse before HTTP
     let err = voice::synthesize(
@@ -858,6 +863,41 @@ fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
         assert!(req.get("speaker_embedding_id").is_none());
     }
     std::env::remove_var("CC_ZONOS_BASE_URL");
+    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
+}
+
+#[test]
+fn zonos_preview_failure_is_returned_without_sapi_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = parsed_project(tmp.path(), "Preview failure page.\\n");
+    let mock = start_sync_mock(|_req| {
+        ResponseTemplate::new(500).set_body_json(json!({ "detail": "preview exploded" }))
+    });
+    let chain = FallbackChain {
+        engines: vec![
+            Arc::new(ZonosEngine::new(
+                &mock.uri,
+                ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::Zh, ZonosVoice::Meilin),
+            )),
+            Arc::new(cc_core::SapiEngine::new()),
+        ],
+        events: Vec::new(),
+    };
+    let err = voice::preview_chain(tmp.path(), &id, &chain).unwrap_err();
+    assert_eq!(err.code(), "engine_error", "{err}");
+    assert!(err.to_string().contains("HTTP 500"), "{err}");
+    assert!(err.to_string().contains("preview exploded"), "{err}");
+    assert!(
+        !project_dir(tmp.path(), &id)
+            .join(VOICE_PREVIEW_WAV)
+            .exists(),
+        "a failed ZONOS preview must not land a SAPI fallback preview"
+    );
+    assert_eq!(
+        mock.capture.lock().unwrap().len(),
+        1,
+        "only ZONOS is attempted; SAPI is never called for preview"
+    );
 }
 
 #[test]

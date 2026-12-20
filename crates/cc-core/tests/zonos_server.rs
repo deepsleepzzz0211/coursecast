@@ -116,6 +116,7 @@ fn configure_fake(env: &mut TestEnv, model_dir: &Path, log: &Path, mode: &str, t
     env.set(EXTERNAL_PORT_ENV, dead_port().to_string());
     env.set(SERVER_ENV, fake_server_exe());
     env.set(cc_core::zonos_model::ZONOS_MODEL_DIR_ENV, model_dir);
+    env.set(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
     env.set(START_TIMEOUT_ENV, timeout_ms.to_string());
     env.set("CC_FAKE_ZONOS_LOG", log);
     env.set("CC_FAKE_ZONOS_MODE", mode);

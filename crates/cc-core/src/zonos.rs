@@ -429,6 +429,8 @@ pub struct ZonosEngine {
     base_url: String,
     /// Built lazily: `reqwest::blocking` refuses to construct inside a tokio runtime.
     http: OnceLock<reqwest::blocking::Client>,
+    /// One-shot model-cache readiness check per engine instance (error message cached).
+    model_checked: OnceLock<std::result::Result<(), String>>,
 }
 
 impl std::fmt::Debug for ZonosEngine {
@@ -441,19 +443,44 @@ impl std::fmt::Debug for ZonosEngine {
 }
 
 impl ZonosEngine {
+    /// Explicit-endpoint constructor (mock/test seam). It marks the model cache check
+    /// as already satisfied because the caller bypassed [`ZonosEngine::from_env`], which
+    /// is the production constructor that verifies the cache and resolves the service.
     pub fn new(base_url: impl Into<String>, config: ZonosConfig) -> Self {
+        let model_checked = OnceLock::new();
+        let _ = model_checked.set(Ok(()));
         ZonosEngine {
             config,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: OnceLock::new(),
+            model_checked,
         }
     }
 
     /// Build from the resolved local service (ticket 04): explicit `CC_ZONOS_BASE_URL`,
-    /// a healthy external `127.0.0.1:1919` service, or a managed child process.
+    /// a healthy external `127.0.0.1:1919` service, or a managed child process. The
+    /// local model cache is verified first: not-ready returns `model_not_ready` without
+    /// downloading, spawning a server, or degrading to another engine.
     pub fn from_env(config: ZonosConfig) -> Result<Self> {
+        crate::zonos_model::ensure_ready()?;
         let base_url = crate::zonos_server::resolve_base_url()?;
         Ok(Self::new(base_url, config))
+    }
+
+    /// Check the model cache once per instance; never downloads and never degrades.
+    fn ensure_model_ready(&self) -> Result<()> {
+        let checked = self.model_checked.get_or_init(|| {
+            crate::zonos_model::ensure_ready().map_err(|err| match err {
+                Error::ModelNotReady { message } => message,
+                other => other.to_string(),
+            })
+        });
+        match checked {
+            Ok(()) => Ok(()),
+            Err(message) => Err(Error::ModelNotReady {
+                message: message.clone(),
+            }),
+        }
     }
 
     pub fn config(&self) -> ZonosConfig {
@@ -527,6 +554,7 @@ impl TtsEngine for ZonosEngine {
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
+        self.ensure_model_ready()?;
         let reference_base64 = match self.config.mode {
             ZonosMode::Preset => None,
             ZonosMode::Clone => {

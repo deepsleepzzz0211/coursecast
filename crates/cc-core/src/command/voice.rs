@@ -324,9 +324,22 @@ pub fn preview(data_dir: &Path, project_id: &str, engine: &dyn TtsEngine) -> Res
     preview_result(project_id, &dir, text, &bytes)
 }
 
-/// Preview through the same fallback chain as synthesis: try engines in order and
-/// land the first result. A chain that includes a clone engine (MiMo or ZONOS clone)
-/// requires the consent gate; ZONOS preset preview needs none.
+/// ZONOS preview never slides down to SAPI: hearing a system voice instead of the
+/// chosen local voice is worse than an explicit error. A construction-time fallback
+/// from ZONOS (`events` carries `from: zonos`) means the service could not start; the
+/// original ZONOS failure is surfaced instead of using the SAPI engine left in the chain.
+fn zonos_chain_error(reason: &str) -> Error {
+    let prefix = "engine `zonos` failed: ";
+    Error::EngineFailure {
+        engine: "zonos".into(),
+        message: reason.strip_prefix(prefix).unwrap_or(reason).to_string(),
+    }
+}
+
+/// Preview through the production fallback chain. MiMo/Edge chains try engines in order
+/// and land the first result; a ZONOS chain tries only ZONOS and never falls back to
+/// SAPI. A chain that includes a clone engine (MiMo or ZONOS clone) requires the consent
+/// gate; ZONOS preset preview needs none.
 pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
     if chain
@@ -336,6 +349,8 @@ pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -
     {
         require_voice_clone_consent(&dir)?;
     }
+    let zonos_chain = chain.engines.iter().any(|e| e.name() == "zonos")
+        || chain.events.iter().any(|e| e.from == "zonos");
     let text = chain
         .engines
         .first()
@@ -348,6 +363,20 @@ pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -
         rate: 1.0,
         reference_audio: ref_path.is_file().then(|| ref_path.clone()),
     };
+    if zonos_chain {
+        if let Some(engine) = chain.engines.iter().find(|e| e.name() == "zonos") {
+            let bytes = engine.synthesize(&request)?;
+            return preview_result(project_id, &dir, text, &bytes);
+        }
+        let reason = chain
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.from == "zonos")
+            .map(|e| e.reason.clone())
+            .unwrap_or_else(|| "ZONOS 服务不可用".to_string());
+        return Err(zonos_chain_error(&reason));
+    }
     let mut last_error = None;
     for engine in &chain.engines {
         match engine.synthesize(&request) {

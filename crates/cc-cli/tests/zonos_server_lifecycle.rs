@@ -155,6 +155,7 @@ fn synthesize_command(
         .env_remove("CC_FAKE_ZONOS_BUSY_PORT")
         .env("CC_ZONOS_SERVER", fake_server_exe())
         .env("CC_ZONOS_MODEL_DIR", model_dir)
+        .env("CC_ZONOS_TEST_MODEL_READY", "1")
         .env("CC_ZONOS_EXTERNAL_PORT", dead_port().to_string())
         .env("CC_ZONOS_START_TIMEOUT_MS", "5000")
         .env("CC_FAKE_ZONOS_LOG", log)
@@ -268,6 +269,7 @@ fn cli_reuses_explicit_external_server_without_killing_it() {
 
     let mut cmd = cli();
     cmd.env("CC_ZONOS_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("CC_ZONOS_TEST_MODEL_READY", "1")
         .env("CC_ZONOS_SERVER", "Z:/definitely/not/zonos3-server.exe")
         .env_remove("CC_TTS_ENGINE")
         .args([

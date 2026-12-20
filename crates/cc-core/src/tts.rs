@@ -414,6 +414,10 @@ pub fn build_fallback_chain_with_zonos(
         let mut events = Vec::new();
         match build_engine(TtsEngineKind::Zonos, edge_voice, zonos) {
             Ok(engine) => engines.push(engine),
+            // A not-ready local model cache is a setup error, not a service failure:
+            // surface `model_not_ready` directly with prepare guidance and never fall
+            // back to SAPI (or Edge) in that case.
+            Err(err @ Error::ModelNotReady { .. }) => return Err(err),
             Err(err) => events.push(FallbackEvent {
                 from: TtsEngineKind::Zonos.as_str().to_string(),
                 to: TtsEngineKind::Sapi.as_str().to_string(),
@@ -552,6 +556,12 @@ pub fn synthesize_pages_locked(
                 .join("; ");
             project.fail(format!("{} 页合成失败: {}", failed_pages.len(), summary))?;
         }
+        save_project(&project, &dir)?;
+    } else if !fallbacks.is_empty() && project.fallbacks != fallbacks {
+        // Even when every page is reused without entering `tts_running`, a
+        // construction-time fallback event of this run must reach project.json so the
+        // report and the UI banner data source agree.
+        project.fallbacks = fallbacks.clone();
         save_project(&project, &dir)?;
     }
 

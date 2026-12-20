@@ -130,6 +130,7 @@ async fn cli_configures_zonos_preference_and_synthesizes_through_mock_server() {
 
     let out = cli()
         .env("CC_ZONOS_BASE_URL", server.uri())
+        .env("CC_ZONOS_TEST_MODEL_READY", "1")
         .args([
             "--data-dir",
             data,
@@ -255,6 +256,7 @@ async fn cli_zonos_clone_requires_consent_and_sends_reference_embedding() {
     // no consent -> structured refusal before any HTTP request or artifact
     let out = cli()
         .env("CC_ZONOS_BASE_URL", server.uri())
+        .env("CC_ZONOS_TEST_MODEL_READY", "1")
         .args([
             "--data-dir",
             data,
@@ -305,6 +307,7 @@ async fn cli_zonos_clone_requires_consent_and_sends_reference_embedding() {
 
     let out = cli()
         .env("CC_ZONOS_BASE_URL", server.uri())
+        .env("CC_ZONOS_TEST_MODEL_READY", "1")
         .args([
             "--data-dir",
             data,

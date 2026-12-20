@@ -22,6 +22,10 @@ pub const ZONOS_MODEL_DIR_ENV: &str = "CC_ZONOS_MODEL_DIR";
 /// Environment variable overriding the mirror base URL (test seam; production uses
 /// the fixed hf-mirror URL below).
 pub const ZONOS_MIRROR_BASE_ENV: &str = "CC_ZONOS_MIRROR_BASE_URL";
+/// Debug-build test seam for mock-server tests: skips the expensive full-manifest hash
+/// in [`ensure_ready`]. Never honored by release builds; `inspect` itself always reads
+/// and verifies the real cache.
+pub const TEST_MODEL_READY_ENV: &str = "CC_ZONOS_TEST_MODEL_READY";
 /// Only allowed distribution source for the ZONOS3-Mini model files.
 pub const ZONOS_MIRROR_BASE_URL: &str = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main";
 /// Model version directory name under the user cache.
@@ -397,6 +401,25 @@ pub fn mirror_base() -> String {
 /// Read-only status of the fixed manifest in `model_dir`.
 pub fn inspect(model_dir: &Path) -> ModelStatus {
     inspect_files(model_dir, MODEL_FILES)
+}
+
+/// Verify the shared model cache is complete and matches the pinned manifest before
+/// synthesis/preview. Never downloads; returns `model_not_ready` with prepare guidance
+/// when any file is missing or corrupt.
+pub fn ensure_ready() -> Result<()> {
+    if cfg!(debug_assertions)
+        && std::env::var_os(TEST_MODEL_READY_ENV).is_some_and(|value| value == "1")
+    {
+        return Ok(());
+    }
+    let status = inspect(&model_dir());
+    if status.ready {
+        Ok(())
+    } else {
+        Err(Error::ModelNotReady {
+            message: status.not_ready_guidance(),
+        })
+    }
 }
 
 /// Explicitly download/verify all missing or corrupt manifest files into `model_dir`.
