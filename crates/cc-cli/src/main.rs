@@ -333,11 +333,13 @@ fn output(value: &serde_json::Value, mode: OutputMode, human: impl FnOnce() -> S
 
 fn main() {
     cc_core::runtime::prepare();
+    let _zonos_shutdown = cc_core::zonos_server::ShutdownGuard::new();
     let cli = Cli::parse();
     match run(&cli) {
         Ok(line) => println!("{line}"),
         Err(err) => {
             println!("{}", json_text(&cc_core::command::error_json(&err)));
+            cc_core::zonos_server::shutdown();
             std::process::exit(1);
         }
     }
@@ -650,6 +652,7 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             }
             // partial failure: still report everything that landed, but fail the command
             println!("{}", output(&value, (*json).into(), summary));
+            cc_core::zonos_server::shutdown();
             std::process::exit(1);
         }
         Cmd::PersonMatte { project, json } => {

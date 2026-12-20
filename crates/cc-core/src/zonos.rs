@@ -1,6 +1,7 @@
-//! Local ZONOS3-Mini TTS engine (tickets 01/02): calls an already-running local
-//! `zonos3-server` over its native HTTP API (`POST /v2/generate`) when an external
-//! service is configured through `CC_ZONOS_BASE_URL`.
+//! Local ZONOS3-Mini TTS engine (tickets 01/02/04): calls the local `zonos3-server`
+//! over its native HTTP API (`POST /v2/generate`). The server endpoint is resolved by
+//! `zonos_server`: explicit `CC_ZONOS_BASE_URL`, a healthy external service on
+//! `127.0.0.1:1919`, or a managed child launched on a free loopback port.
 //!
 //! Wire contract (ZONOS3 servers/api/openapi.yaml):
 //! - preset voices use `speaker_embedding_id` with one of the 12 zh/en default voice
@@ -448,27 +449,10 @@ impl ZonosEngine {
         }
     }
 
-    /// Build from `CC_ZONOS_BASE_URL` (ticket 01 external-service seam; ticket 04 adds
-    /// reuse of a healthy default server and managed subprocess startup).
+    /// Build from the resolved local service (ticket 04): explicit `CC_ZONOS_BASE_URL`,
+    /// a healthy external `127.0.0.1:1919` service, or a managed child process.
     pub fn from_env(config: ZonosConfig) -> Result<Self> {
-        let base_url = match std::env::var("CC_ZONOS_BASE_URL") {
-            Ok(url) if !url.trim().is_empty() => url,
-            Ok(_) => {
-                return Err(failure(
-                    "CC_ZONOS_BASE_URL 为空：请启动本地 zonos3-server 并设置服务地址",
-                ))
-            }
-            Err(std::env::VarError::NotPresent) => {
-                return Err(failure(
-                    "未设置 CC_ZONOS_BASE_URL：请启动本地 zonos3-server 并设置服务地址",
-                ))
-            }
-            Err(std::env::VarError::NotUnicode(v)) => {
-                return Err(Error::InvalidArgument(format!(
-                    "CC_ZONOS_BASE_URL is not valid unicode: {v:?}"
-                )))
-            }
-        };
+        let base_url = crate::zonos_server::resolve_base_url()?;
         Ok(Self::new(base_url, config))
     }
 

@@ -394,6 +394,7 @@ fn write_fatal_log(app_id: &str, message: &str) {
 
 fn main() {
     cc_core::runtime::prepare();
+    let _zonos_shutdown = cc_core::zonos_server::ShutdownGuard::new();
     let context = tauri::generate_context!();
     let app_id = context.config().identifier.clone();
     let result = tauri::Builder::default()
@@ -435,6 +436,7 @@ fn main() {
             download_video,
         ])
         .run(context);
+    cc_core::zonos_server::shutdown();
     if let Err(err) = result {
         let message = format!("[cc-app] fatal: {err}");
         write_fatal_log(&app_id, &message);

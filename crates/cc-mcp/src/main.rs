@@ -28,6 +28,7 @@ struct Args {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     cc_core::runtime::prepare();
+    let _zonos_shutdown = cc_core::zonos_server::ShutdownGuard::new();
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(|| PathBuf::from("data"));
     let service = server::CourseCastMcp::new(data_dir)

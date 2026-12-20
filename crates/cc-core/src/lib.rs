@@ -26,6 +26,7 @@ pub mod voice;
 pub mod wav;
 pub mod zonos;
 pub mod zonos_model;
+pub mod zonos_server;
 
 #[cfg(test)]
 static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
