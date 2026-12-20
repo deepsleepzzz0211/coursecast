@@ -414,6 +414,7 @@ name = "cc-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "dirs",
  "futures-util",
  "image",
  "keyring",

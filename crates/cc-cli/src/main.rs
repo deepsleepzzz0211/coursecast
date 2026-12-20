@@ -3,6 +3,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "cc-cli", about = "课影 CourseCast CLI")]
@@ -138,6 +139,18 @@ enum Cmd {
         /// Revoke the acknowledgement
         #[arg(long)]
         revoke: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the ZONOS model cache status (ready, missing and corrupt files)
+    #[command(name = "zonos_model_status")]
+    ZonosModelStatus {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly download/verify the ZONOS model cache from hf-mirror (resumable)
+    #[command(name = "zonos_model_prepare")]
+    ZonosModelPrepare {
         #[arg(long)]
         json: bool,
     },
@@ -797,6 +810,51 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 format!(
                     "voice_consent: granted={}",
                     value["granted"].as_bool().unwrap_or(false)
+                )
+            }))
+        }
+        Cmd::ZonosModelStatus { json } => {
+            let value = cc_core::command::zonos_model::status()?;
+            Ok(output(&value, (*json).into(), || {
+                format!(
+                    "zonos_model_status: ready={} missing={} corrupt={} dir={}",
+                    value["ready"].as_bool().unwrap_or(false),
+                    value["missing"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["corrupt"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["model_dir"].as_str().unwrap_or_default()
+                )
+            }))
+        }
+        Cmd::ZonosModelPrepare { json } => {
+            let sink: cc_core::zonos_model::ModelProgressSink = Arc::new(|event| {
+                if let Some(message) = &event.message {
+                    eprintln!(
+                        "zonos_model_prepare: {message} ({} / {} bytes)",
+                        event.downloaded_bytes, event.total_bytes
+                    );
+                }
+            });
+            let value = cc_core::command::zonos_model::prepare(Some(&sink))?;
+            Ok(output(&value, (*json).into(), || {
+                format!(
+                    "zonos_model_prepare: ready={} downloaded={} skipped={} bytes={} dir={}",
+                    value["ready"].as_bool().unwrap_or(false),
+                    value["downloaded"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["skipped"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["bytes_downloaded"].as_u64().unwrap_or_default(),
+                    value["model_dir"].as_str().unwrap_or_default()
                 )
             }))
         }

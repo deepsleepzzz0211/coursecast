@@ -25,6 +25,16 @@ pub mod tts;
 pub mod voice;
 pub mod wav;
 pub mod zonos;
+pub mod zonos_model;
+
+#[cfg(test)]
+static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes unit tests that mutate process-global environment variables.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub use cleanup::{clean_artifacts, CleanReport, CLEAN_STAGES};
 pub use consent::{
