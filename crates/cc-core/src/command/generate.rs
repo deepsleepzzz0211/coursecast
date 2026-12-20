@@ -29,6 +29,10 @@ impl TtsEngine for CountingTts {
         self.inner.model()
     }
 
+    fn requires_voice_clone_consent(&self) -> bool {
+        self.inner.requires_voice_clone_consent()
+    }
+
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         let bytes = self.inner.synthesize(request)?;
         (self.on_page)();

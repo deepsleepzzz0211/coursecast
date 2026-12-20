@@ -135,6 +135,10 @@ impl TtsEngine for MimoEngine {
         MIMO_MODEL.to_string()
     }
 
+    fn requires_voice_clone_consent(&self) -> bool {
+        true
+    }
+
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         let ref_path = request.reference_audio.as_ref().ok_or_else(|| {
             failure("voiceclone 需要参考音频 source/voice_ref.wav（先运行 voice_configure）")

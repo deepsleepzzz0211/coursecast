@@ -4,18 +4,29 @@
 //! the ffmpeg normalization to the pipeline's 24kHz mono pcm_s16le format, error
 //! surfacing, and fingerprint invalidation when the dynamic model identity changes.
 
-use cc_core::command::voice::{self, PreferencePatch};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use cc_core::command::voice::{self, PreferencePatch, VOICE_PREVIEW_WAV};
 use cc_core::tts::{FallbackChain, SynthesisOptions};
 use cc_core::wav;
 use cc_core::{
-    create_project, load_project, save_project, synthesize_pages, Stage, TtsEngine, TtsEngineKind,
-    TtsRequest, ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice,
+    create_project, load_project, save_project, set_voice_consent, synthesize_pages, Stage,
+    TtsEngine, TtsEngineKind, TtsRequest, ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode,
+    ZonosVoice,
 };
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Serializes tests that mutate `CC_ZONOS_BASE_URL` (process-global).
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn request(text: &str) -> TtsRequest {
     TtsRequest {
@@ -166,14 +177,255 @@ async fn non_wav_response_is_an_error() {
 }
 
 #[tokio::test]
-async fn clone_mode_is_not_available_in_ticket_01() {
+async fn clone_mode_without_reference_audio_fails_before_any_http_request() {
+    let server = MockServer::start().await;
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    mount_wav_server(&server, Arc::clone(&capture), server_wav_44k()).await;
     let engine = Arc::new(ZonosEngine::new(
-        "http://127.0.0.1:1",
+        server.uri(),
         ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::Zh, ZonosVoice::Meilin),
     ));
+    assert!(engine.requires_voice_clone_consent());
     let err = synthesize(&engine, &request("第一页")).unwrap_err();
     assert_eq!(err.code(), "engine_error");
-    assert!(err.to_string().contains("克隆"), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("参考音频") && message.contains("source/voice_ref.wav"),
+        "{message}"
+    );
+    assert!(
+        capture.lock().unwrap().is_empty(),
+        "missing reference audio must fail before contacting the server"
+    );
+}
+
+#[tokio::test]
+async fn clone_mode_sends_reference_audio_as_base64_embedding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ref_path = tmp.path().join("voice_ref.wav");
+    let reference = wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &[321i16; 900]);
+    std::fs::write(&ref_path, &reference).unwrap();
+
+    let server = MockServer::start().await;
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    mount_wav_server(&server, Arc::clone(&capture), server_wav_44k()).await;
+    let engine = Arc::new(ZonosEngine::new(
+        server.uri(),
+        ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::En, ZonosVoice::Meilin),
+    ));
+    let mut req = request("Clone my voice.");
+    req.reference_audio = Some(ref_path);
+    let out = synthesize(&engine, &req).unwrap();
+
+    let reqs = capture.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let body = &reqs[0];
+    assert_eq!(body["text"], "Clone my voice.");
+    assert_eq!(body["language"], "en_us");
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["format"], "wav");
+    assert_eq!(body["seed"], cc_core::zonos::ZONOS_SEED);
+    assert_eq!(body["speaker_mode"], "embedding");
+    assert_eq!(body["speaker_audio_base64"], BASE64.encode(&reference));
+    assert!(body.get("speaker_embedding_id").is_none());
+    assert_eq!(body.as_object().unwrap().len(), 7, "{body}");
+
+    let info = wav::parse_wav(&out).unwrap();
+    assert_eq!(
+        (info.sample_rate, info.channels, info.bits_per_sample),
+        (24_000, 1, 16)
+    );
+}
+
+/// Long-page chunked synthesis through the real engine + ffmpeg normalization against
+/// the mock server: returns captured request bodies and the landed wav bytes. Every
+/// chunk response carries a distinct DC level so the concatenation order is observable.
+async fn run_chunked_page_case(config: ZonosConfig, text: &str) -> (Vec<Value>, Vec<u8>) {
+    let server = MockServer::start().await;
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let capture_in = Arc::clone(&capture);
+    let responder = move |req: &wiremock::Request| {
+        capture_in
+            .lock()
+            .unwrap()
+            .push(req.body_json::<Value>().unwrap_or(Value::Null));
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let dc: i16 = match n % 3 {
+            0 => 12_000,
+            1 => -12_000,
+            _ => 6_000,
+        };
+        let bytes = wav::encode_mono_pcm16(44_100, &vec![dc; 11_025]); // 0.25 s at 44.1k
+        ResponseTemplate::new(200).set_body_bytes(bytes)
+    };
+    server
+        .register(Mock::given(method("POST")).respond_with(responder))
+        .await;
+    let engine = Arc::new(ZonosEngine::new(server.uri(), config));
+    let out = synthesize(&engine, &request(text)).unwrap();
+    let reqs = capture.lock().unwrap().clone();
+    (reqs, out)
+}
+
+fn assert_chunked_audio_in_order(reqs: &[Value], out: &[u8], expected_chunks: &[String]) {
+    assert_eq!(
+        reqs.len(),
+        expected_chunks.len(),
+        "one request per sentence chunk"
+    );
+    for (i, req) in reqs.iter().enumerate() {
+        assert_eq!(req["text"], expected_chunks[i].as_str());
+        assert_eq!(req["seed"], cc_core::zonos::ZONOS_SEED);
+    }
+    let joined: String = reqs.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(joined, expected_chunks.concat());
+
+    let info = wav::parse_wav(out).unwrap();
+    assert_eq!(
+        (info.sample_rate, info.channels, info.bits_per_sample),
+        (24_000, 1, 16)
+    );
+    let expected_sec = expected_chunks.len() as f64 * 0.25;
+    assert!(
+        (info.duration_sec - expected_sec).abs() < 0.05,
+        "concatenated duration {:.3}s vs expected {:.3}s",
+        info.duration_sec,
+        expected_sec
+    );
+    let samples = wav::decode_mono_pcm16(out).unwrap();
+    let seg = samples.len() / expected_chunks.len();
+    let mean = |slice: &[i16]| slice.iter().map(|&s| s as f64).sum::<f64>() / slice.len() as f64;
+    for chunk_idx in 0..expected_chunks.len() {
+        let expected_dc = match chunk_idx % 3 {
+            0 => 12_000.0,
+            1 => -12_000.0,
+            _ => 6_000.0,
+        };
+        let actual = mean(&samples[chunk_idx * seg..(chunk_idx + 1) * seg]);
+        assert!(
+            (actual - expected_dc).abs() < 500.0,
+            "chunk {chunk_idx} audio must appear in request order: mean {actual} vs {expected_dc}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn long_chinese_page_is_chunked_in_order_with_same_voice_and_seed() {
+    let text: String = (0..22)
+        .map(|i| format!("这是第{i}句测试文本，用于验证长页按句子边界切段。"))
+        .collect();
+    let chunks = cc_core::zonos::split_text_chunks(&text);
+    assert!(
+        chunks.len() >= 2,
+        "expected multiple chunks, got {chunks:?}"
+    );
+    let config = ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::Zh, ZonosVoice::Meilin);
+    let (reqs, out) = run_chunked_page_case(config, &text).await;
+    for req in &reqs {
+        assert_eq!(req["language"], "cmn");
+        assert_eq!(req["speaker_embedding_id"], ZonosVoice::Meilin.default_id());
+    }
+    assert_chunked_audio_in_order(&reqs, &out, &chunks);
+}
+
+#[tokio::test]
+async fn long_english_page_is_chunked_in_order_with_same_voice_and_seed() {
+    let text: String = (0..30)
+        .map(|i| format!("This is sentence number {i} used to verify English chunking. "))
+        .collect();
+    let chunks = cc_core::zonos::split_text_chunks(&text);
+    assert!(
+        chunks.len() >= 2,
+        "expected multiple chunks, got {chunks:?}"
+    );
+    let config = ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::En, ZonosVoice::Imogen);
+    let (reqs, out) = run_chunked_page_case(config, &text).await;
+    for req in &reqs {
+        assert_eq!(req["language"], "en_us");
+        assert_eq!(req["speaker_embedding_id"], ZonosVoice::Imogen.default_id());
+    }
+    assert_chunked_audio_in_order(&reqs, &out, &chunks);
+}
+
+#[tokio::test]
+async fn failing_middle_chunk_fails_the_page_and_leaves_no_artifact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let long_prefix = "这是用于填满第一段的长句子，请稍后继续阅读。".repeat(12);
+    let text = format!("{long_prefix}FAIL 这一段必须触发服务失败。");
+    let chunks = cc_core::zonos::split_text_chunks(&text);
+    assert!(chunks.len() >= 2, "{chunks:?}");
+    assert!(
+        !chunks[0].contains("FAIL") && chunks.iter().any(|c| c.contains("FAIL")),
+        "failure must hit a later chunk: {chunks:?}"
+    );
+    let id = parsed_project(tmp.path(), &format!("{text}\n"));
+
+    let server = MockServer::start().await;
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    let capture_in = Arc::clone(&capture);
+    let raw = server_wav_44k();
+    let responder = move |req: &wiremock::Request| {
+        let body = req.body_json::<Value>().unwrap_or(Value::Null);
+        let failed = body["text"].as_str().is_some_and(|t| t.contains("FAIL"));
+        capture_in.lock().unwrap().push(body);
+        if failed {
+            ResponseTemplate::new(500).set_body_json(json!({ "detail": "chunk exploded" }))
+        } else {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "audio/wav")
+                .set_body_bytes(raw.clone())
+        }
+    };
+    server
+        .register(Mock::given(method("POST")).respond_with(responder))
+        .await;
+
+    let engine = ZonosEngine::new(
+        server.uri(),
+        ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::Zh, ZonosVoice::Meilin),
+    );
+    let options = SynthesisOptions {
+        page_timeout: std::time::Duration::from_secs(10),
+        max_attempts: 1,
+    };
+    let report = synthesize_pages(
+        tmp.path(),
+        &id,
+        &FallbackChain::single(Arc::new(engine)),
+        None,
+        &options,
+    )
+    .unwrap();
+    assert!(report.generated.is_empty());
+    assert_eq!(report.failed_pages.len(), 1);
+    assert!(
+        report.failed_pages[0].error.contains("HTTP 500")
+            && report.failed_pages[0].error.contains("chunk exploded"),
+        "{:?}",
+        report.failed_pages
+    );
+    assert!(
+        !project_dir(tmp.path(), &id)
+            .join("work/audio/slide_001.wav")
+            .exists(),
+        "a page with a failed chunk must not land a partial wav"
+    );
+    let (project, _) = load_project(tmp.path(), &id).unwrap();
+    assert!(!project.stages.contains_key("tts:1"));
+    let reqs = capture.lock().unwrap();
+    assert!(
+        reqs.iter()
+            .any(|r| r["text"].as_str().is_some_and(|t| t.contains("FAIL"))),
+        "the failing chunk must have been requested: {reqs:?}"
+    );
+    assert!(
+        reqs.last().unwrap()["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FAIL"),
+        "requests stop after the failing chunk: {reqs:?}"
+    );
 }
 
 fn parsed_project(data_dir: &Path, script: &str) -> String {
@@ -264,6 +516,13 @@ async fn changing_voice_or_language_changes_fingerprint_and_resynthesizes_pages(
         "dynamic model identity feeds tool_version: {}",
         record.tool_version
     );
+    assert!(
+        record
+            .tool_version
+            .contains(cc_core::zonos::ZONOS_CHUNK_STRATEGY),
+        "chunk strategy version must feed the fingerprint/tool version: {}",
+        record.tool_version
+    );
     let audio =
         std::fs::read(project_dir(tmp.path(), &id).join("work/audio/slide_001.wav")).unwrap();
     let info = wav::parse_wav(&audio).unwrap();
@@ -304,6 +563,7 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
     // preset mode needs no consent acknowledgement
     assert_eq!(configured["consent"], false);
 
+    let _env = lock_env();
     std::env::set_var("CC_ZONOS_BASE_URL", server.uri());
     let result = voice::synthesize(
         tmp.path(),
@@ -313,6 +573,7 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
         &SynthesisOptions::default(),
     );
     std::env::remove_var("CC_ZONOS_BASE_URL");
+    drop(_env);
     let report = result.unwrap();
     assert_eq!(report.generated, vec![1]);
     assert!(report.fallbacks.is_empty());
@@ -324,6 +585,279 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
         reqs[0]["speaker_embedding_id"],
         ZonosVoice::Imogen.default_id()
     );
+}
+
+/// Start a mock server on its own runtime thread so plain sync tests (preview/command
+/// paths call the blocking engine directly) can talk to it without a tokio context.
+struct SyncMock {
+    uri: String,
+    capture: Capture,
+}
+
+fn start_sync_mock(
+    responder: impl Fn(&wiremock::Request) -> ResponseTemplate + Send + Sync + 'static,
+) -> SyncMock {
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let capture_in = Arc::clone(&capture);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let server = MockServer::start().await;
+            let responder = Arc::new(responder);
+            let capture = Arc::clone(&capture_in);
+            let responder_in = Arc::clone(&responder);
+            server
+                .register(Mock::given(method("POST")).respond_with(
+                    move |req: &wiremock::Request| {
+                        capture
+                            .lock()
+                            .unwrap()
+                            .push(req.body_json::<Value>().unwrap_or(Value::Null));
+                        responder_in(req)
+                    },
+                ))
+                .await;
+            tx.send(server.uri()).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    SyncMock {
+        uri: rx.recv().unwrap(),
+        capture,
+    }
+}
+
+fn start_sync_wav_mock() -> SyncMock {
+    let raw = Arc::new(server_wav_44k());
+    start_sync_mock(move |_req| {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "audio/wav")
+            .set_body_bytes(raw.as_ref().clone())
+    })
+}
+
+fn configure_zonos_project(
+    data_dir: &Path,
+    id: &str,
+    mode: ZonosMode,
+    language: ZonosLanguage,
+) -> Value {
+    voice::configure(
+        data_dir,
+        id,
+        None,
+        None,
+        None,
+        PreferencePatch {
+            engine: Some(TtsEngineKind::Zonos),
+            zonos_mode: Some(mode),
+            zonos_language: Some(language),
+            ..PreferencePatch::default()
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn changing_reference_audio_invalidates_all_pages_and_clone_model_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = parsed_project(tmp.path(), "Clone page one.\n\n---\n\nClone page two.\n");
+    let dir = project_dir(tmp.path(), &id);
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    let ref_a = wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &[100i16; 480]);
+    let ref_b = wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &[300i16; 480]);
+    std::fs::write(dir.join("source/voice_ref.wav"), &ref_a).unwrap();
+
+    let server = MockServer::start().await;
+    let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+    mount_wav_server(&server, Arc::clone(&capture), server_wav_44k()).await;
+    let config = ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::En, ZonosVoice::Imogen);
+    let model = ZonosEngine::new(server.uri(), config).model();
+    assert!(model.contains("mode=clone"), "{model}");
+    assert!(model.contains("voice=imogen"), "{model}");
+    assert!(model.contains("language=en"), "{model}");
+    assert!(
+        model.contains(cc_core::zonos::ZONOS_CHUNK_STRATEGY),
+        "{model}"
+    );
+
+    let engine = Arc::new(ZonosEngine::new(server.uri(), config));
+    let first = synthesize_pages(
+        tmp.path(),
+        &id,
+        &FallbackChain::single(Arc::clone(&engine) as Arc<dyn TtsEngine>),
+        None,
+        &SynthesisOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(first.generated, vec![1, 2]);
+    let (project, _) = load_project(tmp.path(), &id).unwrap();
+    let fp_before: Vec<String> = [1, 2]
+        .iter()
+        .map(|p| {
+            project.stages[&format!("tts:{p}")]
+                .input_fingerprint
+                .clone()
+        })
+        .collect();
+    assert_eq!(capture.lock().unwrap().len(), 2);
+
+    // swap the reference audio: every synthesized page must invalidate and regenerate
+    std::fs::write(dir.join("source/voice_ref.wav"), &ref_b).unwrap();
+    let engine = Arc::new(ZonosEngine::new(server.uri(), config));
+    let second = synthesize_pages(
+        tmp.path(),
+        &id,
+        &FallbackChain::single(Arc::clone(&engine) as Arc<dyn TtsEngine>),
+        None,
+        &SynthesisOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(second.generated, vec![1, 2]);
+    assert!(second.skipped.is_empty());
+
+    let (project, _) = load_project(tmp.path(), &id).unwrap();
+    let fp_after: Vec<String> = [1, 2]
+        .iter()
+        .map(|p| {
+            project.stages[&format!("tts:{p}")]
+                .input_fingerprint
+                .clone()
+        })
+        .collect();
+    for page in 0..2 {
+        assert_ne!(
+            fp_before[page],
+            fp_after[page],
+            "page {} fingerprint must include the reference audio hash",
+            page + 1
+        );
+    }
+    let reqs = capture.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0]["speaker_audio_base64"], BASE64.encode(&ref_a));
+    assert_eq!(reqs[3]["speaker_audio_base64"], BASE64.encode(&ref_b));
+}
+
+#[test]
+fn zonos_preview_uses_the_project_language_sample_sentence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = parsed_project(tmp.path(), "Preview page.\\n");
+    let dir = project_dir(tmp.path(), &id);
+    let mock = start_sync_wav_mock();
+    let _env = lock_env();
+    std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
+
+    // default project preference: ZONOS preset zh -> Chinese sample
+    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let result = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["text"], voice::ZONOS_SAMPLE_TEXT_ZH);
+    assert_eq!(result["path"], VOICE_PREVIEW_WAV);
+    let abs = Path::new(result["path_abs"].as_str().unwrap());
+    assert!(abs.is_file(), "preview wav must land");
+    let info = wav::parse_wav(&std::fs::read(abs).unwrap()).unwrap();
+    assert_eq!(
+        (info.sample_rate, info.channels, info.bits_per_sample),
+        (24_000, 1, 16)
+    );
+    assert!(
+        (result["duration_sec"].as_f64().unwrap() - info.duration_sec).abs() < 1e-9,
+        "{result}"
+    );
+    assert_eq!(result["sample_rate"], 24_000);
+    {
+        let reqs = mock.capture.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["text"], voice::ZONOS_SAMPLE_TEXT_ZH);
+        assert_eq!(reqs[0]["language"], "cmn");
+        assert_eq!(
+            reqs[0]["speaker_embedding_id"],
+            ZonosVoice::Meilin.default_id()
+        );
+    }
+
+    // English project preference -> English sample & Imogen voice
+    configure_zonos_project(tmp.path(), &id, ZonosMode::Preset, ZonosLanguage::En);
+    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let result = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["text"], voice::ZONOS_SAMPLE_TEXT_EN);
+    assert!(std::fs::read(dir.join(VOICE_PREVIEW_WAV))
+        .map(|bytes| !bytes.is_empty())
+        .unwrap_or(false));
+    let reqs = mock.capture.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1]["text"], voice::ZONOS_SAMPLE_TEXT_EN);
+    assert_eq!(reqs[1]["language"], "en_us");
+    assert_eq!(
+        reqs[1]["speaker_embedding_id"],
+        ZonosVoice::Imogen.default_id()
+    );
+    std::env::remove_var("CC_ZONOS_BASE_URL");
+}
+
+#[test]
+fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = parsed_project(tmp.path(), "Clone consent page.\\n");
+    let dir = project_dir(tmp.path(), &id);
+    let reference = wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &[200i16; 960]);
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    std::fs::write(dir.join("source/voice_ref.wav"), &reference).unwrap();
+    configure_zonos_project(tmp.path(), &id, ZonosMode::Clone, ZonosLanguage::Zh);
+
+    let mock = start_sync_wav_mock();
+    let _env = lock_env();
+    std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
+
+    // without consent: shared synthesis command and preview both refuse before HTTP
+    let err = voice::synthesize(
+        tmp.path(),
+        &id,
+        TtsEngineKind::Zonos,
+        None,
+        &SynthesisOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(err.to_string().contains("声音授权确认"), "{err}");
+    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let err = voice::preview_chain(tmp.path(), &id, &chain).unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(err.to_string().contains("声音授权确认"), "{err}");
+    assert!(mock.capture.lock().unwrap().is_empty());
+    assert!(!dir.join("work/audio/slide_001.wav").exists());
+    assert!(!dir.join(VOICE_PREVIEW_WAV).exists());
+
+    // after consent: both clone synthesis and preview run the clone request shape
+    set_voice_consent(&dir, true.into()).unwrap();
+    let report = voice::synthesize(
+        tmp.path(),
+        &id,
+        TtsEngineKind::Zonos,
+        None,
+        &SynthesisOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.generated, vec![1]);
+    assert!(report.fallbacks.is_empty());
+    let preview = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["text"], voice::ZONOS_SAMPLE_TEXT_ZH);
+
+    let reqs = mock.capture.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs.iter() {
+        assert_eq!(req["speaker_mode"], "embedding");
+        assert_eq!(req["speaker_audio_base64"], BASE64.encode(&reference));
+        assert!(req.get("speaker_embedding_id").is_none());
+    }
+    std::env::remove_var("CC_ZONOS_BASE_URL");
 }
 
 #[test]

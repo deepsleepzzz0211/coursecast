@@ -53,6 +53,35 @@ pub fn encode_mono_pcm16(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     out
 }
 
+/// Decode the samples of a mono 16-bit PCM wav. Used to concatenate chunked engine
+/// output (ZONOS sentence chunks) without re-encoding anything.
+pub fn decode_mono_pcm16(bytes: &[u8]) -> Result<Vec<i16>> {
+    let info = parse_wav(bytes)?;
+    if info.channels != 1 || info.bits_per_sample != 16 {
+        return Err(Error::InvalidWav(format!(
+            "expected mono 16-bit PCM, got {} ch / {} bit",
+            info.channels, info.bits_per_sample
+        )));
+    }
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        let body = i + 8;
+        let end = body
+            .checked_add(size)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| Error::InvalidWav("data chunk truncated".into()))?;
+        if &bytes[i..i + 4] == b"data" {
+            return Ok(bytes[body..end]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect());
+        }
+        i = end + (size & 1);
+    }
+    Err(Error::InvalidWav("missing data chunk".into()))
+}
+
 /// Parse a wav file's header. Errors carry code `wav_invalid`.
 pub fn parse(path: &Path) -> Result<WavInfo> {
     let bytes = fs::read(path)?;

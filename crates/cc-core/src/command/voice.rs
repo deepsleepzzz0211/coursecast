@@ -22,9 +22,25 @@ use std::path::{Path, PathBuf};
 
 /// Fixed sample sentence for 试听克隆效果 (PRD §4.2 Step3).
 pub const SAMPLE_TEXT: &str = "大家好，欢迎来到我的课程，这就是我克隆出来的声音。";
+/// Fixed Chinese sample sentence for ZONOS 试听当前配置.
+pub const ZONOS_SAMPLE_TEXT_ZH: &str = "大家好，欢迎来到我的课程，现在为你试听本地语音合成的效果。";
+/// Fixed English sample sentence for ZONOS 试听当前配置.
+pub const ZONOS_SAMPLE_TEXT_EN: &str =
+    "Hello, and welcome to my course. This is a preview of my local voice synthesis.";
 
 /// The landed preview artifact, relative to the project directory.
 pub const VOICE_PREVIEW_WAV: &str = "work/voice_preview.wav";
+
+fn preview_text(project: &crate::Project, engine_name: &str) -> &'static str {
+    if engine_name == "zonos" {
+        match project.tts.zonos_language {
+            ZonosLanguage::Zh => ZONOS_SAMPLE_TEXT_ZH,
+            ZonosLanguage::En => ZONOS_SAMPLE_TEXT_EN,
+        }
+    } else {
+        SAMPLE_TEXT
+    }
+}
 
 /// Build the chain for `preference` and synthesize through the shared command path.
 /// An explicit `zonos` preference takes its mode/voice/language from the project's
@@ -73,8 +89,13 @@ pub fn synthesize_with_chain_locked(
     options: &SynthesisOptions,
 ) -> Result<SynthesisReport> {
     let (_, dir) = load_project(data_dir, project_id)?;
-    // 合规门：真正会走克隆引擎（有 Key 时才在链里）之前必须有《声音授权确认》
-    if chain.engines.iter().any(|e| e.name() == "mimo") {
+    // 合规门：真正会走克隆引擎（MiMo 有 Key 时才在链里；ZONOS 克隆按引擎模式判定）
+    // 之前必须有《声音授权确认》；预置合成不需要授权。
+    if chain
+        .engines
+        .iter()
+        .any(|e| e.requires_voice_clone_consent())
+    {
         require_voice_clone_consent(&dir)?;
     }
     synthesize_pages_locked(data_dir, project_id, chain, pages, options)
@@ -284,33 +305,45 @@ pub fn status(data_dir: &Path, project_id: &str) -> Result<Value> {
 }
 
 /// 试听克隆效果: synthesize the fixed sample sentence with `engine` and land it at
-/// work/voice_preview.wav for the embedded player.
+/// work/voice_preview.wav for the embedded player. ZONOS uses the fixed sample sentence
+/// of the project language; clone engines require the consent gate.
 pub fn preview(data_dir: &Path, project_id: &str, engine: &dyn TtsEngine) -> Result<Value> {
-    let (_project, dir) = load_project(data_dir, project_id)?;
-    if engine.name() == "mimo" {
+    let (project, dir) = load_project(data_dir, project_id)?;
+    if engine.requires_voice_clone_consent() {
         require_voice_clone_consent(&dir)?;
     }
+    let text = preview_text(&project, engine.name());
     let ref_path = dir.join("source").join("voice_ref.wav");
     let request = TtsRequest {
-        text: SAMPLE_TEXT.to_string(),
+        text: text.to_string(),
         style: None,
         rate: 1.0,
         reference_audio: ref_path.is_file().then(|| ref_path.clone()),
     };
     let bytes = engine.synthesize(&request)?;
-    preview_result(project_id, &dir, &bytes)
+    preview_result(project_id, &dir, text, &bytes)
 }
 
 /// Preview through the same fallback chain as synthesis: try engines in order and
-/// land the first result. A chain that includes MiMo requires the consent gate.
+/// land the first result. A chain that includes a clone engine (MiMo or ZONOS clone)
+/// requires the consent gate; ZONOS preset preview needs none.
 pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -> Result<Value> {
-    let (_project, dir) = load_project(data_dir, project_id)?;
-    if chain.engines.iter().any(|e| e.name() == "mimo") {
+    let (project, dir) = load_project(data_dir, project_id)?;
+    if chain
+        .engines
+        .iter()
+        .any(|e| e.requires_voice_clone_consent())
+    {
         require_voice_clone_consent(&dir)?;
     }
+    let text = chain
+        .engines
+        .first()
+        .map(|e| preview_text(&project, e.name()))
+        .unwrap_or(SAMPLE_TEXT);
     let ref_path = dir.join("source").join("voice_ref.wav");
     let request = TtsRequest {
-        text: SAMPLE_TEXT.to_string(),
+        text: text.to_string(),
         style: None,
         rate: 1.0,
         reference_audio: ref_path.is_file().then(|| ref_path.clone()),
@@ -318,14 +351,14 @@ pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -
     let mut last_error = None;
     for engine in &chain.engines {
         match engine.synthesize(&request) {
-            Ok(bytes) => return preview_result(project_id, &dir, &bytes),
+            Ok(bytes) => return preview_result(project_id, &dir, text, &bytes),
             Err(err) => last_error = Some(err),
         }
     }
     Err(last_error.unwrap_or_else(|| Error::InvalidArgument("没有可用的语音引擎，无法试听".into())))
 }
 
-fn preview_result(project_id: &str, dir: &Path, bytes: &[u8]) -> Result<Value> {
+fn preview_result(project_id: &str, dir: &Path, text: &str, bytes: &[u8]) -> Result<Value> {
     let info = crate::wav::parse_wav(bytes)?;
     let abs = dir.join(VOICE_PREVIEW_WAV);
     std::fs::create_dir_all(abs.parent().expect("work dir has a parent"))?;
@@ -333,7 +366,7 @@ fn preview_result(project_id: &str, dir: &Path, bytes: &[u8]) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "project_id": project_id,
-        "text": SAMPLE_TEXT,
+        "text": text,
         "path": VOICE_PREVIEW_WAV,
         "path_abs": abs.display().to_string(),
         "duration_sec": info.duration_sec,

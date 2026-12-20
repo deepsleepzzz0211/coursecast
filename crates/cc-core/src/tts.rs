@@ -45,6 +45,11 @@ pub trait TtsEngine: Send + Sync {
     /// artifact storage so failed attempts never leave partial files behind (the SAPI
     /// engine's own private temp file is the one sanctioned exception).
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>>;
+    /// True when this engine clones a voice and therefore needs the
+    /// 《声音授权确认》 acknowledgement before synthesis or preview.
+    fn requires_voice_clone_consent(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic offline engine: sine wav whose duration scales with text length and
