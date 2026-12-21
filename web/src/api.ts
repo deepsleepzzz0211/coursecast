@@ -6,8 +6,12 @@
  * is never authoritative.
  */
 import { invoke as tauriInvoke, convertFileSrc } from "@tauri-apps/api/core";
-import type { ProgressEvent } from "./types";
-import { mockInvoke, subscribeMockProgress } from "./mockAdapter";
+import type { ProgressEvent, ZonosModelProgressEvent } from "./types";
+import {
+  mockInvoke,
+  subscribeMockProgress,
+  subscribeMockZonosModelProgress,
+} from "./mockAdapter";
 
 export const inTauri = "__TAURI_INTERNALS__" in window;
 
@@ -49,4 +53,21 @@ export async function subscribeProgress(
     return un;
   }
   return subscribeMockProgress(cb);
+}
+
+// ---------------------------------------------------------------------------
+// ZONOS model download progress (ticket 07): Tauri event / browser mock emitter
+// ---------------------------------------------------------------------------
+
+/** Subscribe to `zonos_model_prepare` progress. Returns an unsubscribe function. */
+export async function subscribeZonosModelProgress(
+  cb: (ev: ZonosModelProgressEvent) => void,
+): Promise<() => void> {
+  if (inTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<ZonosModelProgressEvent>("cc-zonos-model-progress", (e) =>
+      cb(e.payload),
+    );
+  }
+  return subscribeMockZonosModelProgress(cb);
 }

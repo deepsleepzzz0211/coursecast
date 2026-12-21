@@ -8,6 +8,7 @@ import LayoutPreview from "./LayoutPreview.vue";
 import type { Layout, LayoutAnchor, ProjectEntry } from "../types";
 
 const props = defineProps<{ project: ProjectEntry }>();
+const emit = defineEmits<{ (e: "goto", step: number): void }>();
 
 const layout = ref<Layout>({
   mode: "preset",
@@ -67,6 +68,7 @@ const segStateText: Record<string, string> = {
 
 const generating = ref(false);
 const generateError = ref<string | null>(null);
+const modelNotReady = ref<string | null>(null);
 const failedSegment = ref<string | null>(null);
 const fallbackBanner = ref<string | null>(null);
 const filmSrc = ref<string | null>(null);
@@ -291,6 +293,7 @@ async function generate() {
   }
   generating.value = true;
   generateError.value = null;
+  modelNotReady.value = null;
   failedSegment.value = null;
   fallbackBanner.value = null;
   savedTo.value = null;
@@ -320,6 +323,11 @@ async function generate() {
     filmTotal.value = v.total_sec ?? null;
     pipSource.value = v.segments?.render?.pip ?? "";
     filmFresh.value = true;
+  } else if (v.error?.code === "model_not_ready") {
+    // 模型未准备不是普通合成失败：展示专用准备指引，而不是泛化的“生成失败”。
+    failedSegment.value = v.error?.segment || null;
+    modelNotReady.value = v.error?.message || "本地 ZONOS 模型尚未准备完成";
+    generateError.value = null;
   } else {
     failedSegment.value = v.error?.segment || null;
     generateError.value = v.error?.message || "生成失败";
@@ -401,6 +409,22 @@ function segStateLabel(state: string): string {
       title="还没有逐字稿：生成的成片会没有讲解声音；建议先回第 3 步填写"
       class="banner"
     />
+    <el-alert
+      v-if="modelNotReady"
+      type="warning"
+      show-icon
+      :closable="true"
+      class="banner"
+      @close="modelNotReady = null"
+    >
+      <template #title>本地 ZONOS 模型未就绪（model_not_ready），暂不能开始生成</template>
+      <div class="model-not-ready-body">
+        <span>{{ modelNotReady }}</span>
+        <el-button size="small" type="primary" @click="emit('goto', 4)">
+          去第 4 步下载模型
+        </el-button>
+      </div>
+    </el-alert>
     <el-alert v-if="generateError" :title="generateError" type="error" show-icon :closable="true" class="banner" />
     <el-alert
       v-if="fallbackBanner"
@@ -658,6 +682,13 @@ function segStateLabel(state: string): string {
 }
 .banner {
   margin-bottom: 0;
+}
+.model-not-ready-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
 }
 .card {
   background: #fff;

@@ -65,6 +65,45 @@ export interface ZonosVoiceOption {
   detail: string
 }
 
+/** Per-file state of the local ZONOS model cache (`zonos_model_status`). */
+export interface ZonosModelFileStatus {
+  path: string
+  size: number
+  sha256: string
+  state: "ready" | "missing" | "corrupt"
+  actual_size?: number | null
+  partial_bytes: number
+}
+
+/** Read-only `zonos_model_status` result (shared cc-core command shape). */
+export interface ZonosModelStatus {
+  ok: true
+  ready: boolean
+  model_dir: string
+  mirror: string
+  file_count: number
+  ready_count: number
+  total_bytes: number
+  ready_bytes: number
+  files: ZonosModelFileStatus[]
+  missing: string[]
+  corrupt: string[]
+  prepare_command: string
+  next: string
+  downloaded?: string[]
+  skipped?: string[]
+  bytes_downloaded?: number
+}
+
+/** `cc-zonos-model-progress` event emitted while `zonos_model_prepare` runs. */
+export interface ZonosModelProgressEvent {
+  state: "start" | "progress" | "done" | "failed"
+  file?: string | null
+  downloaded_bytes: number
+  total_bytes: number
+  message?: string | null
+}
+
 export type LayoutMode = "free" | "preset"
 export type LayoutPreset = "bottom_right" | "bottom_left" | "right_bar"
 

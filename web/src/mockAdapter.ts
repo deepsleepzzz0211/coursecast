@@ -2,7 +2,7 @@
 //! mockFixtures and every long-running command replays a canned progress-event script.
 //! It owns no stage, invalidation or consent state: the same command always answers the
 //! same way, so browser preview can never become a second domain implementation.
-import type { ProgressEvent } from "./types";
+import type { ProgressEvent, ZonosModelProgressEvent } from "./types";
 import {
   MOCK_GENERATE_CARD_EVENTS,
   MOCK_GENERATE_EVENTS,
@@ -15,6 +15,11 @@ import {
   MOCK_SLIDES,
   MOCK_TTS_PREFERENCE,
   MOCK_VOICE_PREVIEW_TEXT,
+  MOCK_ZONOS_MODEL_NOT_READY,
+  MOCK_ZONOS_MODEL_PREPARE_EVENTS,
+  MOCK_ZONOS_MODEL_PREPARE_FAILED_EVENTS,
+  MOCK_ZONOS_MODEL_PREPARE_FAILURE,
+  MOCK_ZONOS_MODEL_READY,
   mockMattePreview,
   mockReferenceSample,
   mockWavDataUrl,
@@ -26,6 +31,30 @@ const mockProgressListeners = new Set<(ev: ProgressEvent) => void>();
 export function subscribeMockProgress(cb: (ev: ProgressEvent) => void): () => void {
   mockProgressListeners.add(cb);
   return () => mockProgressListeners.delete(cb);
+}
+
+const mockZonosModelListeners = new Set<(ev: ZonosModelProgressEvent) => void>();
+
+// `?mockZonosModelFail=1` makes the first prepare replay the failure fixture so
+// the browser preview can exercise failure + retry; the retry then succeeds.
+let mockZonosModelFailOnce =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("mockZonosModelFail") === "1";
+
+export function subscribeMockZonosModelProgress(
+  cb: (ev: ZonosModelProgressEvent) => void,
+): () => void {
+  mockZonosModelListeners.add(cb);
+  return () => mockZonosModelListeners.delete(cb);
+}
+
+async function replayZonosModelPrepare(
+  steps: Array<{ delay_ms: number; event: ZonosModelProgressEvent }>,
+) {
+  for (const step of steps) {
+    await sleep(step.delay_ms);
+    mockZonosModelListeners.forEach((cb) => cb(step.event));
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -183,6 +212,22 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
       return { ok: true, granted: true } as T;
     case "voice_consent_set":
       return { ok: true, granted: !!args?.granted } as T;
+    case "zonos_model_status":
+      return {
+        ...(args?.ready ? MOCK_ZONOS_MODEL_READY : MOCK_ZONOS_MODEL_NOT_READY),
+      } as T;
+    case "zonos_model_prepare": {
+      const queryFailure = mockZonosModelFailOnce;
+      if (queryFailure) mockZonosModelFailOnce = false;
+      const simulateFailure = !!args?.simulateFailure || queryFailure;
+      await replayZonosModelPrepare(
+        simulateFailure
+          ? MOCK_ZONOS_MODEL_PREPARE_FAILED_EVENTS
+          : MOCK_ZONOS_MODEL_PREPARE_EVENTS,
+      );
+      if (simulateFailure) throw MOCK_ZONOS_MODEL_PREPARE_FAILURE;
+      return { ...MOCK_ZONOS_MODEL_READY } as T;
+    }
 
     // ---- Step 5 出镜视频 ----------------------------------------------------
     case "person_video_set": {

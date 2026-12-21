@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { assetUrl, call, inTauri } from "../api";
+import {
+  assetUrl,
+  call,
+  inTauri,
+  subscribeZonosModelProgress,
+} from "../api";
 import { notify } from "../notify";
 import { normalizeTtsPreference } from "../preference";
 import { wizard } from "../wizard";
@@ -17,6 +22,8 @@ import type {
   VoiceEngineKind,
   ZonosLanguage,
   ZonosMode,
+  ZonosModelProgressEvent,
+  ZonosModelStatus,
   ZonosVoice,
 } from "../types";
 
@@ -48,6 +55,12 @@ const sampleLoading = ref<ZonosVoice | null>(null);
 const samplePlaying = ref<ZonosVoice | null>(null);
 const sampleCache = new Map<ZonosVoice, string>();
 let sampleAudio: HTMLAudioElement | null = null;
+const modelStatus = ref<ZonosModelStatus | null>(null);
+const modelLoading = ref(false);
+const modelPreparing = ref(false);
+const modelError = ref<string | null>(null);
+const modelNotReady = ref<string | null>(null);
+const modelProgress = ref<ZonosModelProgressEvent | null>(null);
 
 const isZonosClone = computed(() => engine.value === "zonos" && zonosMode.value === "clone");
 const zonosVoices = computed(() => zonosVoicesFor(zonosLanguage.value));
@@ -63,6 +76,52 @@ const canPreview = computed(() => {
   if (zonosMode.value === "clone") return !!refName.value && consent.value;
   return true;
 });
+
+const modelReady = computed(() => !!modelStatus.value?.ready);
+const modelPercent = computed(() => {
+  const ev = modelProgress.value;
+  if (!ev || !ev.total_bytes) return 0;
+  return Math.max(
+    0,
+    Math.min(100, Math.floor((ev.downloaded_bytes / ev.total_bytes) * 100))
+  );
+});
+const modelSummary = computed(() => {
+  const s = modelStatus.value;
+  if (!s) return "";
+  const parts = [
+    `${s.ready_count} / ${s.file_count} 个文件`,
+    `${formatBytes(s.ready_bytes)} / ${formatBytes(s.total_bytes)}`,
+  ];
+  if (s.missing.length) parts.push(`缺少 ${s.missing.length} 个`);
+  if (s.corrupt.length) parts.push(`损坏/校验失败 ${s.corrupt.length} 个`);
+  return parts.join(" · ");
+});
+const modelProblemDetail = computed(() => {
+  const s = modelStatus.value;
+  if (!s || s.ready) return "";
+  const items = [
+    ...s.corrupt.slice(0, 2).map((p) => `损坏：${p}`),
+    ...s.missing.slice(0, 2).map((p) => `缺少：${p}`),
+  ];
+  const hidden =
+    s.corrupt.length + s.missing.length - items.length;
+  return items.join("；") + (hidden > 0 ? `；另有 ${hidden} 个文件未就绪` : "");
+});
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) {
+    return `${Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0))} B`;
+  }
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unit]}`;
+}
 
 /** MiMo 生成前的三项前置条件。顺序与用户实际操作的顺序一致。 */
 const mimoChecks = computed(() => [
@@ -121,9 +180,12 @@ const footerHint = computed(() => {
 });
 
 let unlisten: (() => void) | null = null;
+let unlistenModel: (() => void) | null = null;
 
 onMounted(async () => {
+  await subscribeModelProgress();
   await refresh();
+  await refreshModelStatus();
   if (inTauri) {
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");
     unlisten = await getCurrentWebview().onDragDropEvent((ev: any) => {
@@ -139,6 +201,7 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   unlisten?.();
+  unlistenModel?.();
   stopSample();
 });
 
@@ -159,6 +222,66 @@ function applyTts(raw: unknown) {
 function clearPreview() {
   previewUrl.value = null;
   previewText.value = "";
+}
+
+async function subscribeModelProgress() {
+  try {
+    unlistenModel = await subscribeZonosModelProgress((ev) => {
+      modelProgress.value = ev;
+      if (ev.state === "failed") {
+        modelError.value = ev.message || "ZONOS 模型下载或校验失败";
+      }
+    });
+  } catch {
+    /* 进度事件不可用；准备命令本身仍可完成 */
+  }
+}
+
+async function refreshModelStatus() {
+  modelLoading.value = true;
+  const v = await call<any>("zonos_model_status");
+  if (v.ok) {
+    modelStatus.value = v as ZonosModelStatus;
+    if (modelStatus.value.ready) {
+      modelNotReady.value = null;
+      modelError.value = null;
+    }
+  } else {
+    modelError.value = v.error?.message || "读取 ZONOS 模型状态失败";
+  }
+  modelLoading.value = false;
+}
+
+async function downloadZonosModel() {
+  if (modelPreparing.value) return;
+  modelPreparing.value = true;
+  modelError.value = null;
+  modelNotReady.value = null;
+  modelProgress.value = {
+    state: "start",
+    file: null,
+    downloaded_bytes: modelStatus.value?.ready_bytes ?? 0,
+    total_bytes: modelStatus.value?.total_bytes ?? 0,
+    message: "准备下载 ZONOS 模型…",
+  };
+  const v = await call<any>("zonos_model_prepare");
+  if (v.ok) {
+    modelStatus.value = v as ZonosModelStatus;
+    modelProgress.value = {
+      state: "done",
+      file: null,
+      downloaded_bytes: modelStatus.value.ready_bytes,
+      total_bytes: modelStatus.value.total_bytes,
+      message: "ZONOS 模型已就绪",
+    };
+    sampleCache.clear();
+    notify.success("ZONOS 模型已下载并校验完成");
+  } else {
+    modelError.value =
+      v.error?.message || "下载 ZONOS 模型失败，可点击重试（断点文件会保留）";
+    await refreshModelStatus();
+  }
+  modelPreparing.value = false;
 }
 
 async function refresh() {
@@ -266,8 +389,13 @@ async function playSample(voice: ZonosVoice) {
     sampleLoading.value = null;
     if (!v.ok) {
       const message = v.error?.message || "读取音色原声样本失败";
-      error.value = message;
-      notify.error(message);
+      if (v.error?.code === "model_not_ready") {
+        modelNotReady.value = message;
+        await refreshModelStatus();
+      } else {
+        error.value = message;
+        notify.error(message);
+      }
       return;
     }
     url = String(v.data_url || "");
@@ -387,8 +515,13 @@ async function listenPreview() {
     previewUrl.value = assetUrl(v.path_abs);
   } else {
     const message = v.error?.message || "试听失败";
-    if (engine.value === "zonos") error.value = message;
-    notify.error(message);
+    if (v.error?.code === "model_not_ready") {
+      modelNotReady.value = message;
+      await refreshModelStatus();
+    } else {
+      if (engine.value === "zonos") error.value = message;
+      notify.error(message);
+    }
   }
   previewing.value = false;
 }
@@ -407,6 +540,27 @@ async function toggleConsent(value: boolean) {
 <template>
   <div class="step4">
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="true" />
+    <el-alert
+      v-if="modelNotReady && engine === 'zonos'"
+      type="warning"
+      show-icon
+      :closable="true"
+      class="model-not-ready-alert"
+      @close="modelNotReady = null"
+    >
+      <template #title>本地 ZONOS 模型未就绪（model_not_ready）</template>
+      <div class="model-not-ready-body">
+        <span>{{ modelNotReady }}</span>
+        <el-button
+          size="small"
+          type="primary"
+          :loading="modelPreparing"
+          @click="downloadZonosModel"
+        >
+          下载 ZONOS 模型
+        </el-button>
+      </div>
+    </el-alert>
     <el-alert
       v-if="isZonosClone && !consent"
       type="warning"
@@ -507,6 +661,82 @@ async function toggleConsent(value: boolean) {
     </section>
 
     <template v-if="engine === 'zonos'">
+      <section class="card model-card">
+        <div class="model-head">
+          <h3>本地 ZONOS 模型</h3>
+          <el-tag
+            :type="modelReady ? 'success' : modelLoading ? 'info' : 'warning'"
+            size="small"
+            effect="light"
+          >
+            {{ modelReady ? "已就绪" : modelLoading ? "检查中…" : "未就绪" }}
+          </el-tag>
+        </div>
+        <p class="hint">
+          模型仅从 hf-mirror.com 按需下载到本机缓存，不会在后台自动下载；未就绪时无法试听或合成。
+        </p>
+        <template v-if="modelStatus">
+          <p class="model-summary">
+            {{ modelReady ? "已校验本地模型" : "模型文件情况" }}：{{ modelSummary }}
+          </p>
+          <p v-if="!modelReady && modelProblemDetail" class="model-problems">
+            {{ modelProblemDetail }}
+          </p>
+          <p class="model-dir">模型目录：{{ modelStatus.model_dir }}</p>
+          <p class="model-dir">
+            准备命令：<code>{{ modelStatus.prepare_command }}</code>
+          </p>
+        </template>
+        <p v-else-if="modelLoading" class="hint">正在读取模型状态…</p>
+        <el-alert
+          v-if="modelError"
+          :title="modelError"
+          type="error"
+          show-icon
+          :closable="false"
+          class="model-error"
+        />
+        <div
+          v-if="
+            modelPreparing ||
+            (modelProgress &&
+              (modelProgress.state === 'start' || modelProgress.state === 'progress'))
+          "
+          class="model-progress"
+        >
+          <el-progress :percentage="modelPercent" :stroke-width="8" />
+          <p class="hint model-progress-text">
+            {{ modelProgress?.message || "正在准备 ZONOS 模型…" }}
+            <template v-if="modelProgress && modelProgress.total_bytes > 0">
+              （{{ formatBytes(modelProgress.downloaded_bytes) }} /
+              {{ formatBytes(modelProgress.total_bytes) }}）
+            </template>
+          </p>
+        </div>
+        <div class="model-actions">
+          <el-button
+            v-if="!modelReady"
+            type="primary"
+            :loading="modelPreparing"
+            :disabled="modelLoading"
+            @click="downloadZonosModel"
+          >
+            {{ modelError ? "重试下载" : "下载 ZONOS 模型" }}
+          </el-button>
+          <el-button
+            v-else
+            :loading="modelLoading"
+            :disabled="modelPreparing"
+            @click="refreshModelStatus"
+          >
+            重新检查模型
+          </el-button>
+          <span v-if="!modelReady && !modelPreparing" class="hint model-action-hint">
+            失败后重试会复用已下载的断点文件
+          </span>
+        </div>
+      </section>
+
       <section class="card">
         <h3>合成方式</h3>
         <el-radio-group v-model="zonosMode" :disabled="engineSaving" @change="setZonosMode">
@@ -854,6 +1084,72 @@ async function toggleConsent(value: boolean) {
 }
 .voice-item :deep(.el-button) {
   flex-shrink: 0;
+}
+
+/* ---------- 本地 ZONOS 模型 ---------- */
+.model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.model-head h3 {
+  margin: 0;
+}
+.model-summary {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cc-text, #1f2633);
+}
+.model-problems {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #9a6a1b;
+  word-break: break-all;
+}
+.model-dir {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--cc-muted, #5f6b7d);
+  word-break: break-all;
+}
+.model-dir code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f1f4f9;
+  color: var(--cc-text, #1f2633);
+}
+.model-error {
+  margin: 8px 0;
+}
+.model-progress {
+  margin: 10px 0 4px;
+}
+.model-progress-text {
+  margin: 6px 0 0;
+}
+.model-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+.model-action-hint {
+  margin: 0;
+}
+.model-not-ready-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
 }
 
 /* ---------- 生成前检查 ---------- */

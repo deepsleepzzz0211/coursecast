@@ -5,7 +5,14 @@
  * shell. Nothing here is authoritative; the adapter only replays these values.
  */
 
-import type { Layout, ProjectEntry, ProgressEvent, TtsPreference } from "./types";
+import type {
+  Layout,
+  ProjectEntry,
+  ProgressEvent,
+  TtsPreference,
+  ZonosModelProgressEvent,
+  ZonosModelStatus,
+} from "./types";
 
 export function mockThumb(i: number, n: number): string {
   const hue = Math.round((i / Math.max(n, 1)) * 360);
@@ -129,6 +136,156 @@ export function mockReferenceSample(voice: string, language: string) {
     data_url: mockWavDataUrl(),
   };
 }
+
+// ---- ZONOS model status / prepare progress fixtures (ticket 07) -------------
+
+const MOCK_MODEL_TOTAL_BYTES = 1_161_527_792;
+
+function mockModelFiles(ready: boolean): ZonosModelStatus["files"] {
+  const sizes = [
+    663_150_624,
+    452_325_440,
+    45_385_728,
+    ...Array.from({ length: 36 }, (_, i) => (i + 1) * 1000),
+  ];
+  return sizes.map((size, i) => {
+    const path =
+      i === 0
+        ? "gguf/backbone-ptq.gguf"
+        : i === 1
+          ? "gguf/zac-keep2.gguf"
+          : i === 2
+            ? "gguf/spk-encoder.gguf"
+            : `gguf/voices/mock/voice-${i - 2}.bin`;
+    return {
+      path,
+      size,
+      sha256: "mock-sha256",
+      state: ready ? ("ready" as const) : ("missing" as const),
+      actual_size: ready ? size : null,
+      partial_bytes: 0,
+    };
+  });
+}
+
+const MOCK_NOT_READY_FILES = mockModelFiles(false);
+
+/** Not-ready model cache fixture (39 files missing) — the default Step4 status. */
+export const MOCK_ZONOS_MODEL_NOT_READY: ZonosModelStatus = {
+  ok: true,
+  ready: false,
+  model_dir: "mock://cache/coursecast/models/zonos3-mini",
+  mirror: "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main",
+  file_count: 39,
+  ready_count: 0,
+  total_bytes: MOCK_MODEL_TOTAL_BYTES,
+  ready_bytes: 0,
+  files: MOCK_NOT_READY_FILES,
+  missing: MOCK_NOT_READY_FILES.map((f) => f.path),
+  corrupt: [],
+  prepare_command: "cc-cli zonos_model_prepare --json",
+  next: "运行 `cc-cli zonos_model_prepare --json` 或在 App Step4 下载 ZONOS 模型",
+};
+
+/** Ready model cache fixture returned by the mock `zonos_model_prepare`. */
+export const MOCK_ZONOS_MODEL_READY: ZonosModelStatus = {
+  ok: true,
+  ready: true,
+  model_dir: "mock://cache/coursecast/models/zonos3-mini",
+  mirror: "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main",
+  file_count: 39,
+  ready_count: 39,
+  total_bytes: MOCK_MODEL_TOTAL_BYTES,
+  ready_bytes: MOCK_MODEL_TOTAL_BYTES,
+  files: mockModelFiles(true),
+  missing: [],
+  corrupt: [],
+  prepare_command: "cc-cli zonos_model_prepare --json",
+  next: "ZONOS 模型已就绪，可直接合成或试听",
+  downloaded: [
+    "gguf/backbone-ptq.gguf",
+    "gguf/zac-keep2.gguf",
+    "gguf/spk-encoder.gguf",
+  ],
+  skipped: [],
+  bytes_downloaded: MOCK_MODEL_TOTAL_BYTES,
+};
+
+/** Progress script replayed by the mock `zonos_model_prepare` on success. */
+export const MOCK_ZONOS_MODEL_PREPARE_EVENTS: Array<{
+  delay_ms: number;
+  event: ZonosModelProgressEvent;
+}> = [
+  {
+    delay_ms: 0,
+    event: {
+      state: "start",
+      file: null,
+      downloaded_bytes: 0,
+      total_bytes: MOCK_MODEL_TOTAL_BYTES,
+      message: "准备 ZONOS 模型（39 个文件）",
+    },
+  },
+  {
+    delay_ms: 450,
+    event: {
+      state: "progress",
+      file: "gguf/backbone-ptq.gguf",
+      downloaded_bytes: 220_000_000,
+      total_bytes: MOCK_MODEL_TOTAL_BYTES,
+      message: "下载 gguf/backbone-ptq.gguf",
+    },
+  },
+  {
+    delay_ms: 450,
+    event: {
+      state: "progress",
+      file: "gguf/zac-keep2.gguf",
+      downloaded_bytes: 880_000_000,
+      total_bytes: MOCK_MODEL_TOTAL_BYTES,
+      message: "已下载并校验 gguf/backbone-ptq.gguf",
+    },
+  },
+  {
+    delay_ms: 450,
+    event: {
+      state: "done",
+      file: null,
+      downloaded_bytes: MOCK_MODEL_TOTAL_BYTES,
+      total_bytes: MOCK_MODEL_TOTAL_BYTES,
+      message: "ZONOS 模型已就绪",
+    },
+  },
+];
+
+/** Failure progress fixture (e.g. mirror HTTP 500/404) for mock failure state. */
+export const MOCK_ZONOS_MODEL_PREPARE_FAILED_EVENTS: Array<{
+  delay_ms: number;
+  event: ZonosModelProgressEvent;
+}> = [
+  MOCK_ZONOS_MODEL_PREPARE_EVENTS[0],
+  {
+    delay_ms: 300,
+    event: {
+      state: "failed",
+      file: "gguf/backbone-ptq.gguf",
+      downloaded_bytes: 0,
+      total_bytes: MOCK_MODEL_TOTAL_BYTES,
+      message:
+        "下载 gguf/backbone-ptq.gguf 失败（已重试 3 次）：mock mirror 返回 HTTP 404；请运行 `cc-cli zonos_model_prepare --json` 重试（断点文件会保留）",
+    },
+  },
+];
+
+/** Structured `model_not_ready` failure envelope returned by the failing mock path. */
+export const MOCK_ZONOS_MODEL_PREPARE_FAILURE = {
+  ok: false,
+  error: {
+    code: "model_not_ready",
+    message:
+      "下载 gguf/backbone-ptq.gguf 失败（已重试 3 次）：mock mirror 返回 HTTP 404；请运行 `cc-cli zonos_model_prepare --json` 重试（断点文件会保留）",
+  },
+};
 
 /** One replayed progress event; the fixture owns the delay before it fires. */
 export interface MockProgressStep {

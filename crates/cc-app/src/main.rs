@@ -16,7 +16,8 @@ use cc_app::pipeline::{
     download_video_impl, final_video_impl, generate_impl, layout_get_impl, layout_set_impl,
     person_matte_impl, person_matte_skip_impl, person_status_impl, person_video_set_impl,
     voice_configure_impl, voice_consent_get_impl, voice_consent_set_impl, voice_preview_chain_impl,
-    voice_reference_sample_impl, voice_status_impl, EventSink,
+    voice_reference_sample_impl, voice_status_impl, zonos_model_prepare_impl,
+    zonos_model_status_impl, EventSink,
 };
 use serde_json::Value;
 use std::io::Write;
@@ -39,6 +40,13 @@ fn progress_sink(app: &tauri::AppHandle) -> EventSink {
     let app = app.clone();
     Arc::new(move |ev| {
         let _ = app.emit("cc-progress", &ev);
+    })
+}
+
+fn model_progress_sink(app: &tauri::AppHandle) -> cc_core::zonos_model::ModelProgressSink {
+    let app = app.clone();
+    Arc::new(move |ev| {
+        let _ = app.emit("cc-zonos-model-progress", &ev);
     })
 }
 
@@ -232,6 +240,20 @@ async fn voice_preview(
 #[tauri::command]
 fn voice_consent_get(state: tauri::State<'_, AppState>, project_id: String) -> Value {
     to_json(voice_consent_get_impl(&state.data_dir, &project_id))
+}
+
+/// Step 4: read-only ZONOS model cache status (never downloads).
+#[tauri::command]
+async fn zonos_model_status() -> Result<Value, String> {
+    ok(blocking(zonos_model_status_impl).await)
+}
+
+/// Step 4: explicit ZONOS model prepare. Progress (download/verify) streams on the
+/// `cc-zonos-model-progress` event; failures return the standard structured envelope.
+#[tauri::command]
+async fn zonos_model_prepare(app: tauri::AppHandle) -> Result<Value, String> {
+    let sink = model_progress_sink(&app);
+    ok(blocking(move || zonos_model_prepare_impl(&sink)).await)
 }
 
 #[expect(
@@ -452,6 +474,8 @@ fn main() {
             voice_reference_sample,
             voice_consent_get,
             voice_consent_set,
+            zonos_model_status,
+            zonos_model_prepare,
             person_status,
             person_video_set,
             person_matte_skip,

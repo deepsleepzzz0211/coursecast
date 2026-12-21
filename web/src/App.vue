@@ -334,7 +334,7 @@ watch(view, async (next) => {
         />
         <Step4Voice v-else-if="currentStep === 4" :project="active!" @next="advance(5)" />
         <Step5Person v-else-if="currentStep === 5" :project="active!" @next="advance(6)" />
-        <Step6Generate v-else-if="currentStep === 6" :project="active!" />
+        <Step6Generate v-else-if="currentStep === 6" :project="active!" @goto="advance" />
       </section>
 
       <div class="wizard-nav">

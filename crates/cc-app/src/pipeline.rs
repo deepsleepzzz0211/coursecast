@@ -80,6 +80,19 @@ pub fn voice_consent_get_impl(data_dir: &Path, project_id: &str) -> Result<Value
     cc_core::command::voice::consent_get(data_dir, project_id)
 }
 
+/// Step 4: read-only status of the ZONOS model cache (shared command layer).
+pub fn zonos_model_status_impl() -> Result<Value> {
+    cc_core::command::zonos_model::status()
+}
+
+/// Step 4: explicit ZONOS model download/verify (shared command layer). Progress
+/// events are forwarded through `progress`; never called implicitly.
+pub fn zonos_model_prepare_impl(
+    progress: &cc_core::zonos_model::ModelProgressSink,
+) -> Result<Value> {
+    cc_core::command::zonos_model::prepare(Some(progress))
+}
+
 // ---------------------------------------------------------------------------
 // Step 5 (传出镜视频): upload + early matte preview
 // ---------------------------------------------------------------------------
