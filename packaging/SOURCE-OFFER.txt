@@ -36,6 +36,11 @@
 8. Rust crates 依赖（MIT / Apache-2.0 / BSD / MPL / ISC 等）
    完整清单与钉死版本：仓库 Cargo.lock；各 crate 源码见 crates.io 对应仓库。
 
+9. ZONOS3-Mini 本地语音服务 zonos3-server（MIT）
+   源码：https://github.com/Zyphra/ZONOS3-Mini
+   本包 zonos3-server.exe 与 ggml*.dll 由该仓库 servers/ggml 的 Release 构建产物随包分发；
+   许可与第三方组件文本：随包 ZONOS3-LICENSE、ZONOS3-NOTICE、ZONOS3-LICENSES/。
+
 —
 
 上述 GPL-3.0 组件的源码要约依 GPL-3.0 第 3 条(b)项对任何第三方有效期至少三年。
