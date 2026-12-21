@@ -91,7 +91,11 @@ function onCreated(p: ProjectEntry) {
   wizard.projectId = p.project_id;
   wizard.pageCount = 0;
   wizard.consent = false;
-  wizard.engine = "mimo";
+  wizard.engine = "zonos";
+  wizard.edgeVoice = "xiaoxiao";
+  wizard.zonosMode = "preset";
+  wizard.zonosLanguage = "zh";
+  wizard.zonosVoice = "meilin";
   wizard.hasPerson = false;
   wizard.missing = [];
   wizard.loaded = false;
@@ -231,7 +235,7 @@ watch(view, async (next) => {
           <ul>
             <li><span class="prep-dot">1</span><div><strong>课件</strong><span>PDF、PPTX，或按顺序命名的图片文件夹</span></div></li>
             <li><span class="prep-dot">2</span><div><strong>逐页讲稿</strong><span>粘贴整份讲稿，或直接从 PPT 备注导入</span></div></li>
-            <li><span class="prep-dot">3</span><div><strong>配音方式</strong><span>MiMo 克隆本人音色，或 Edge 预置朗读</span></div></li>
+            <li><span class="prep-dot">3</span><div><strong>配音方式</strong><span>本地 ZONOS 预置/克隆、MiMo 克隆，或 Edge 预置朗读</span></div></li>
             <li><span class="prep-dot">4</span><div><strong>出镜视频（必选）</strong><span>30–60 秒半身视频；背景不干净也能用卡片兜底</span></div></li>
           </ul>
         </div>

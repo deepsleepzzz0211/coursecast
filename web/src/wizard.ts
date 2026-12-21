@@ -1,16 +1,24 @@
 import { reactive } from "vue";
 import { call } from "./api";
-import type { VoiceEngineKind } from "./types";
+import { normalizeTtsPreference } from "./preference";
+import type { EdgeVoice, VoiceEngineKind, ZonosLanguage, ZonosMode, ZonosVoice } from "./types";
 
 function eligibility(
   consent: boolean,
   hasPerson: boolean,
-  engine: VoiceEngineKind
+  engine: VoiceEngineKind,
+  zonosMode: ZonosMode
 ): { ok: boolean; reason?: string } {
   if (engine === "mimo" && !consent) {
     return {
       ok: false,
       reason: "MiMo 克隆需要先勾选《声音授权确认》；也可以改用 Edge 朗读（免授权）",
+    };
+  }
+  if (engine === "zonos" && zonosMode === "clone" && !consent) {
+    return {
+      ok: false,
+      reason: "本地 ZONOS 克隆需要先勾选《声音授权确认》；也可以改用预置音色（免授权）",
     };
   }
   if (!hasPerson) {
@@ -28,7 +36,11 @@ export const wizard = reactive({
   projectId: "",
   pageCount: 0,
   consent: false,
-  engine: "mimo" as VoiceEngineKind,
+  engine: "zonos" as VoiceEngineKind,
+  edgeVoice: "xiaoxiao" as EdgeVoice,
+  zonosMode: "preset" as ZonosMode,
+  zonosLanguage: "zh" as ZonosLanguage,
+  zonosVoice: "meilin" as ZonosVoice,
   hasPerson: false,
   missing: [] as string[],
   loaded: false,
@@ -43,7 +55,17 @@ export const wizard = reactive({
     ]);
     this.pageCount = slides.ok ? Number(slides.count || 0) : 0;
     this.consent = voice.ok ? !!voice.consent : false;
-    this.engine = voice.ok && voice.tts?.engine === "edge" ? "edge" : "mimo";
+    if (voice.ok) {
+      const tts = normalizeTtsPreference(voice.tts);
+      this.engine = tts.engine;
+      this.edgeVoice = tts.edge_voice;
+      this.zonosMode = tts.zonos_mode;
+      this.zonosLanguage = tts.zonos_language;
+      this.zonosVoice = tts.zonos_voice;
+    } else {
+      this.engine = "mimo";
+      this.zonosMode = "preset";
+    }
     this.hasPerson = person.ok ? !!person.has_video : false;
     this.missing = status.ok ? status.missing || [] : [];
     this.loaded = true;
@@ -56,12 +78,12 @@ export const wizard = reactive({
   canEnter(step: number): { ok: boolean; reason?: string } {
     if (step <= 2) return { ok: true };
     if (!this.pageCount) return { ok: false, reason: "请先上传课件并完成渲染" };
-    if (step >= 6) return eligibility(this.consent, this.hasPerson, this.engine);
+    if (step >= 6) return eligibility(this.consent, this.hasPerson, this.engine, this.zonosMode);
     return { ok: true };
   },
 
   canGenerate(): { ok: boolean; reason?: string } {
     if (!this.pageCount) return { ok: false, reason: "请先上传课件并完成渲染" };
-    return eligibility(this.consent, this.hasPerson, this.engine);
+    return eligibility(this.consent, this.hasPerson, this.engine, this.zonosMode);
   },
 });

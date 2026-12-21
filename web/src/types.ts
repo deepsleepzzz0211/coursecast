@@ -31,12 +31,38 @@ export interface SegmentState {
   total?: number | null
 }
 
-export type VoiceEngineKind = "mimo" | "edge"
+export type VoiceEngineKind = "zonos" | "mimo" | "edge"
 export type EdgeVoice = "xiaoxiao" | "yunxi"
+export type ZonosMode = "preset" | "clone"
+export type ZonosLanguage = "zh" | "en"
+export type ZonosVoice =
+  | "meilin"
+  | "haoran"
+  | "cillian"
+  | "imogen"
+  | "jett"
+  | "morgana"
+  | "rupert"
+  | "sakura"
+  | "savannah"
+  | "thaddeus"
+  | "willow"
+  | "wyatt"
 
 export interface TtsPreference {
   engine: VoiceEngineKind
   edge_voice: EdgeVoice
+  zonos_mode: ZonosMode
+  zonos_voice: ZonosVoice
+  zonos_language: ZonosLanguage
+}
+
+/** One built-in ZONOS preset voice (12 zh/en voices from the local model manifest). */
+export interface ZonosVoiceOption {
+  id: ZonosVoice
+  language: ZonosLanguage
+  label: string
+  detail: string
 }
 
 export type LayoutMode = "free" | "preset"

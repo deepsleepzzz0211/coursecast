@@ -17,6 +17,8 @@ use crate::tts::{
 use crate::voice::configure_reference_audio;
 use crate::zonos::{ZonosLanguage, ZonosMode, ZonosVoice};
 use crate::{load_project, ProjectLock};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -301,6 +303,37 @@ pub fn status(data_dir: &Path, project_id: &str) -> Result<Value> {
         "ref_audio": ref_audio,
         "consent": voice_consent_granted(&dir),
         "tts": tts_json(&project.tts),
+    }))
+}
+
+/// Play a preset voice's original reference clip straight from the local model cache.
+/// This reads the pinned sample file only; it never launches the server or runs
+/// synthesis. Returns the clip as a data URL so the app player needs no asset scope
+/// for the user cache.
+pub fn reference_sample(voice: ZonosVoice) -> Result<Value> {
+    let model_dir = crate::zonos_model::model_dir();
+    let relative = voice.sample_file();
+    let path = model_dir.join(relative);
+    if !path.is_file() {
+        return Err(Error::ModelNotReady {
+            message: format!(
+                "ZONOS 音色参考样本未准备（{}）；请运行 `cc-cli zonos_model_prepare --json` 或在 App Step4 下载模型（模型目录：{}）",
+                relative,
+                model_dir.display()
+            ),
+        });
+    }
+    let bytes = std::fs::read(&path)?;
+    let mime = voice.sample_mime();
+    Ok(json!({
+        "ok": true,
+        "voice": voice.as_str(),
+        "language": voice.language().as_str(),
+        "path": relative,
+        "path_abs": path.display().to_string(),
+        "mime": mime,
+        "bytes": bytes.len(),
+        "data_url": format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
     }))
 }
 

@@ -2,14 +2,32 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { assetUrl, call, inTauri } from "../api";
 import { notify } from "../notify";
+import { normalizeTtsPreference } from "../preference";
 import { wizard } from "../wizard";
-import type { EdgeVoice, ProjectEntry, VoiceEngineKind } from "../types";
+import {
+  ZONOS_VOICES,
+  defaultZonosVoice,
+  zonosLanguageLabel,
+  zonosVoiceLanguage,
+  zonosVoicesFor,
+} from "../zonos";
+import type {
+  EdgeVoice,
+  ProjectEntry,
+  VoiceEngineKind,
+  ZonosLanguage,
+  ZonosMode,
+  ZonosVoice,
+} from "../types";
 
 const props = defineProps<{ project: ProjectEntry }>();
 const emit = defineEmits<{ (e: "next"): void }>();
 
-const engine = ref<VoiceEngineKind>("mimo");
+const engine = ref<VoiceEngineKind>("zonos");
 const edgeVoice = ref<EdgeVoice>("xiaoxiao");
+const zonosMode = ref<ZonosMode>("preset");
+const zonosLanguage = ref<ZonosLanguage>("zh");
+const zonosVoice = ref<ZonosVoice>("meilin");
 const engineSaving = ref(false);
 const keyInputRef = ref<any>(null);
 const hasKey = ref(false);
@@ -26,9 +44,25 @@ const consent = ref(false);
 const consentLoading = ref(true);
 const error = ref<string | null>(null);
 const dragOver = ref(false);
-const canPreview = computed(
-  () => engine.value === "edge" || (hasKey.value && !!refName.value && consent.value)
-);
+const sampleLoading = ref<ZonosVoice | null>(null);
+const samplePlaying = ref<ZonosVoice | null>(null);
+const sampleCache = new Map<ZonosVoice, string>();
+let sampleAudio: HTMLAudioElement | null = null;
+
+const isZonosClone = computed(() => engine.value === "zonos" && zonosMode.value === "clone");
+const zonosVoices = computed(() => zonosVoicesFor(zonosLanguage.value));
+const selectedZonosVoiceLabel = computed(() => {
+  const found =
+    zonosVoicesFor(zonosLanguage.value).find((v) => v.id === zonosVoice.value) ??
+    ZONOS_VOICES.find((v) => v.id === zonosVoice.value);
+  return found ? found.label : zonosVoice.value;
+});
+const canPreview = computed(() => {
+  if (engine.value === "edge") return true;
+  if (engine.value === "mimo") return hasKey.value && !!refName.value && consent.value;
+  if (zonosMode.value === "clone") return !!refName.value && consent.value;
+  return true;
+});
 
 /** MiMo 生成前的三项前置条件。顺序与用户实际操作的顺序一致。 */
 const mimoChecks = computed(() => [
@@ -54,8 +88,34 @@ const mimoChecks = computed(() => [
   },
 ]);
 const remaining = computed(() => mimoChecks.value.filter((c) => !c.done).length);
+const zonosCloneChecks = computed(() => [
+  {
+    key: "ref",
+    label: "参考音频",
+    desc: refName.value
+      ? `已入库${refDuration.value ? `（${refDuration.value.toFixed(1)} 秒）` : ""}`
+      : "上传 10–30 秒本人说话的录音（mp3 / wav / m4a）",
+    done: !!refName.value,
+  },
+  {
+    key: "consent",
+    label: "声音授权",
+    desc: consent.value ? "已确认声音归属" : "勾选下方「声音授权确认」",
+    done: consent.value,
+  },
+]);
+const zonosRemaining = computed(() =>
+  zonosMode.value === "clone" ? zonosCloneChecks.value.filter((c) => !c.done).length : 0
+);
+const zonosReady = computed(() => zonosMode.value === "preset" || zonosRemaining.value === 0);
 const footerHint = computed(() => {
   if (engine.value === "edge") return "Edge 朗读无需 Key 和声音授权，可直接继续";
+  if (engine.value === "zonos") {
+    if (zonosMode.value === "preset") return "本地 ZONOS 预置音色无需 Key 和声音授权，可直接继续";
+    if (!consent.value) return "克隆模式需要先勾选《声音授权确认》，未授权无法试听或生成";
+    if (!refName.value) return "克隆模式还需要上传参考音频才能试听或生成";
+    return "本地 ZONOS 克隆已就绪，可以试听或继续";
+  }
   if (remaining.value === 0) return "3 项已完成，可以继续";
   return `还差 ${remaining.value} 项，生成前需要补齐`;
 });
@@ -77,7 +137,29 @@ onMounted(async () => {
     });
   }
 });
-onUnmounted(() => unlisten?.());
+onUnmounted(() => {
+  unlisten?.();
+  stopSample();
+});
+
+function applyTts(raw: unknown) {
+  const pref = normalizeTtsPreference(raw);
+  engine.value = pref.engine;
+  edgeVoice.value = pref.edge_voice;
+  zonosMode.value = pref.zonos_mode;
+  zonosLanguage.value = pref.zonos_language;
+  zonosVoice.value = pref.zonos_voice;
+  wizard.engine = pref.engine;
+  wizard.edgeVoice = pref.edge_voice;
+  wizard.zonosMode = pref.zonos_mode;
+  wizard.zonosLanguage = pref.zonos_language;
+  wizard.zonosVoice = pref.zonos_voice;
+}
+
+function clearPreview() {
+  previewUrl.value = null;
+  previewText.value = "";
+}
 
 async function refresh() {
   consentLoading.value = true;
@@ -88,26 +170,25 @@ async function refresh() {
     refDuration.value = v.ref_audio ? v.ref_audio.duration_sec : null;
     consent.value = v.consent;
     wizard.consent = !!v.consent;
-    engine.value = v.tts?.engine === "edge" ? "edge" : "mimo";
-    edgeVoice.value = v.tts?.edge_voice === "yunxi" ? "yunxi" : "xiaoxiao";
-    wizard.engine = engine.value;
+    applyTts(v.tts);
   } else {
     error.value = v.error?.message || "读取声音配置失败";
   }
   consentLoading.value = false;
 }
 
-async function persistPreference(nextEngine: VoiceEngineKind, nextVoice: EdgeVoice) {
+async function persistPreference() {
   engineSaving.value = true;
   const v = await call<any>("voice_configure", {
     projectId: props.project.project_id,
-    engine: nextEngine,
-    edgeVoice: nextVoice,
+    engine: engine.value,
+    edgeVoice: edgeVoice.value,
+    zonosMode: zonosMode.value,
+    zonosVoice: zonosVoice.value,
+    zonosLanguage: zonosLanguage.value,
   });
   if (v.ok) {
-    engine.value = v.tts?.engine === "edge" ? "edge" : "mimo";
-    edgeVoice.value = v.tts?.edge_voice === "yunxi" ? "yunxi" : "xiaoxiao";
-    wizard.engine = engine.value;
+    applyTts(v.tts);
   } else {
     notify.error(v.error?.message || "保存配音方式失败");
     await refresh();
@@ -116,15 +197,111 @@ async function persistPreference(nextEngine: VoiceEngineKind, nextVoice: EdgeVoi
 }
 
 async function setEngine(value: string | number | boolean | undefined) {
-  const next: VoiceEngineKind = value === "edge" ? "edge" : "mimo";
+  const next: VoiceEngineKind = value === "zonos" ? "zonos" : value === "edge" ? "edge" : "mimo";
   engine.value = next;
-  await persistPreference(next, edgeVoice.value);
+  wizard.engine = next;
+  stopSample();
+  clearPreview();
+  await persistPreference();
 }
 
 async function setEdgeVoice(value: string | number | boolean | undefined) {
   const next: EdgeVoice = value === "yunxi" ? "yunxi" : "xiaoxiao";
   edgeVoice.value = next;
-  await persistPreference(engine.value, next);
+  wizard.edgeVoice = next;
+  clearPreview();
+  await persistPreference();
+}
+
+async function setZonosMode(value: string | number | boolean | undefined) {
+  const next: ZonosMode = value === "clone" ? "clone" : "preset";
+  zonosMode.value = next;
+  wizard.zonosMode = next;
+  stopSample();
+  clearPreview();
+  await persistPreference();
+}
+
+async function setZonosLanguage(value: string | number | boolean | undefined) {
+  const next: ZonosLanguage = value === "en" ? "en" : "zh";
+  zonosLanguage.value = next;
+  zonosVoice.value = defaultZonosVoice(next);
+  wizard.zonosLanguage = next;
+  wizard.zonosVoice = zonosVoice.value;
+  stopSample();
+  clearPreview();
+  await persistPreference();
+}
+
+async function setZonosVoice(voice: ZonosVoice) {
+  if (zonosVoice.value === voice) return;
+  zonosVoice.value = voice;
+  zonosLanguage.value = zonosVoiceLanguage(voice);
+  wizard.zonosVoice = voice;
+  wizard.zonosLanguage = zonosLanguage.value;
+  clearPreview();
+  await persistPreference();
+}
+
+function stopSample() {
+  if (sampleAudio) {
+    sampleAudio.pause();
+    sampleAudio.src = "";
+    sampleAudio = null;
+  }
+  samplePlaying.value = null;
+}
+
+async function playSample(voice: ZonosVoice) {
+  if (samplePlaying.value === voice) {
+    stopSample();
+    return;
+  }
+  stopSample();
+  if (sampleLoading.value) return;
+  let url = sampleCache.get(voice);
+  if (!url) {
+    sampleLoading.value = voice;
+    const v = await call<any>("voice_reference_sample", { voice });
+    sampleLoading.value = null;
+    if (!v.ok) {
+      const message = v.error?.message || "读取音色原声样本失败";
+      error.value = message;
+      notify.error(message);
+      return;
+    }
+    url = String(v.data_url || "");
+    if (!url) {
+      notify.error("音色原声样本为空");
+      return;
+    }
+    sampleCache.set(voice, url);
+  }
+  const audio = new Audio(url);
+  sampleAudio = audio;
+  samplePlaying.value = voice;
+  audio.onended = () => {
+    if (sampleAudio === audio) {
+      sampleAudio = null;
+      samplePlaying.value = null;
+    }
+  };
+  audio.onerror = () => {
+    if (sampleAudio === audio) {
+      sampleAudio = null;
+      samplePlaying.value = null;
+      notify.error("原声样本播放失败");
+    }
+  };
+  try {
+    await audio.play();
+  } catch {
+    if (sampleAudio === audio) {
+      sampleAudio = null;
+      samplePlaying.value = null;
+    }
+    notify.error("无法播放原声样本，请重试");
+  }
 }
 
 function focusKeyInput() {
@@ -191,6 +368,16 @@ async function listenPreview() {
     notify.warning("MiMo 试听需要先保存 Key、上传参考音频并勾选授权");
     return;
   }
+  if (isZonosClone.value) {
+    if (!consent.value) {
+      notify.warning("本地 ZONOS 克隆需要先勾选《声音授权确认》");
+      return;
+    }
+    if (!refName.value) {
+      notify.warning("本地 ZONOS 克隆需要先上传参考音频");
+      return;
+    }
+  }
   previewing.value = true;
   previewUrl.value = null;
   const v = await call<any>("voice_preview", { projectId: props.project.project_id });
@@ -199,7 +386,9 @@ async function listenPreview() {
     // Tauri 的 audio 元素不能直接读取磁盘绝对路径，必须走 asset 协议。
     previewUrl.value = assetUrl(v.path_abs);
   } else {
-    notify.error(v.error?.message || "试听失败");
+    const message = v.error?.message || "试听失败";
+    if (engine.value === "zonos") error.value = message;
+    notify.error(message);
   }
   previewing.value = false;
 }
@@ -218,20 +407,30 @@ async function toggleConsent(value: boolean) {
 <template>
   <div class="step4">
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="true" />
+    <el-alert
+      v-if="isZonosClone && !consent"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="本地 ZONOS 克隆需要先勾选《声音授权确认》：未授权时无法试听克隆效果或生成成片"
+    />
 
     <section class="card">
       <h3>配音方式</h3>
       <el-radio-group v-model="engine" :disabled="engineSaving" @change="setEngine">
+        <el-radio-button value="zonos">本地 ZONOS（预置 / 克隆）</el-radio-button>
         <el-radio-button value="mimo">MiMo 克隆（我的声音）</el-radio-button>
         <el-radio-button value="edge">Edge 朗读（免 Key）</el-radio-button>
       </el-radio-group>
       <p class="hint voice-hint">
-        「克隆音色」就是用你上传的一段参考录音，复制出听起来像你本人的声音，再用它朗读全篇讲稿。
-        不想录音的话，也可以改用 Edge 的预置播音音色。
+        本地 ZONOS 使用本机模型合成，可选内置中英文预置音色或克隆你的声音；克隆音色会用你上传的参考录音复刻出听起来像你本人的声音。也可以改用 MiMo 克隆或 Edge 预置朗读。
       </p>
       <p class="privacy-note">
         <template v-if="engine === 'mimo'">
           生成时，逐页讲稿与参考音频会发送给小米 MiMo；课件和出镜视频不会上传。
+        </template>
+        <template v-else-if="engine === 'zonos'">
+          生成时，逐页讲稿与参考音频（仅克隆模式）只在本机交给本地 ZONOS 模型，不会上传到云端。
         </template>
         <template v-else>
           生成时，逐页讲稿会发送给微软 Edge 朗读服务；课件和出镜视频不会上传。
@@ -245,6 +444,9 @@ async function toggleConsent(value: boolean) {
         <h3>生成前检查</h3>
         <span v-if="engine === 'mimo'" class="check-badge" :class="{ done: remaining === 0 }">
           {{ 3 - remaining }} / 3
+        </span>
+        <span v-else-if="engine === 'zonos'" class="check-badge" :class="{ done: zonosReady }">
+          {{ zonosMode === "preset" ? "无需授权" : zonosReady ? "已就绪" : `还差 ${zonosRemaining} 项` }}
         </span>
       </div>
 
@@ -269,12 +471,157 @@ async function toggleConsent(value: boolean) {
           <span class="check-state">{{ c.done ? "已完成" : "待完成" }}</span>
         </li>
       </ul>
+      <ul v-else-if="isZonosClone" class="check-list">
+        <li v-for="c in zonosCloneChecks" :key="c.key" :class="{ done: c.done }">
+          <span class="check-icon" aria-hidden="true">
+            <svg v-if="c.done" viewBox="0 0 16 16">
+              <path
+                d="M3.5 8.5l3 3 6-7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.9"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <span class="check-body">
+            <strong>{{ c.label }}</strong>
+            <span>{{ c.desc }}</span>
+          </span>
+          <span class="check-state">{{ c.done ? "已完成" : "待完成" }}</span>
+        </li>
+      </ul>
 
       <p v-if="engine === 'mimo'" class="check-sum" :class="{ done: remaining === 0 }">
         {{ remaining === 0 ? "3 项已完成，可以继续" : `还差 ${remaining} 项，生成前需要补齐` }}
       </p>
+      <p v-else-if="engine === 'zonos'" class="check-sum" :class="{ done: zonosReady }">
+        <template v-if="zonosMode === 'preset'">
+          本地 ZONOS 预置音色无需 Key 和声音授权，可直接继续
+        </template>
+        <template v-else-if="zonosReady">本地 ZONOS 克隆已就绪，可以试听或继续</template>
+        <template v-else>还差 {{ zonosRemaining }} 项，克隆试听与生成前需要补齐</template>
+      </p>
       <p v-else class="check-sum done">Edge 朗读无需 Key 和声音授权，可直接继续</p>
     </section>
+
+    <template v-if="engine === 'zonos'">
+      <section class="card">
+        <h3>合成方式</h3>
+        <el-radio-group v-model="zonosMode" :disabled="engineSaving" @change="setZonosMode">
+          <el-radio-button value="preset">预置音色</el-radio-button>
+          <el-radio-button value="clone">声音克隆</el-radio-button>
+        </el-radio-group>
+        <p class="hint edge-note">
+          预置模式使用内置中英文音色，无需 Key 和声音授权；克隆模式使用你上传的参考音频复刻本音色，需勾选声音授权。
+        </p>
+      </section>
+
+      <section class="card">
+        <h3>项目语言</h3>
+        <p class="hint">
+          ZONOS 仅支持中文与英文；预置音色列表与试听示例句会跟随项目语言。
+        </p>
+        <el-radio-group
+          v-model="zonosLanguage"
+          :disabled="engineSaving"
+          @change="setZonosLanguage"
+        >
+          <el-radio-button value="zh">中文</el-radio-button>
+          <el-radio-button value="en">English</el-radio-button>
+        </el-radio-group>
+      </section>
+
+      <section v-if="zonosMode === 'preset'" class="card">
+        <h3>预置音色</h3>
+        <p class="hint">
+          共 12 个中英文预置音色，当前语言显示 {{ zonosVoices.length }} 个。点击「原声样本」直接播放内置参考录音，不触发生成推理。
+        </p>
+        <ul class="voice-grid">
+          <li
+            v-for="v in zonosVoices"
+            :key="v.id"
+            class="voice-item"
+            :class="{ selected: zonosVoice === v.id }"
+          >
+            <button
+              type="button"
+              class="voice-select"
+              :disabled="engineSaving"
+              @click="setZonosVoice(v.id)"
+            >
+              <strong>{{ v.label }}</strong>
+              <span>{{ v.detail }}</span>
+            </button>
+            <el-button
+              size="small"
+              :loading="sampleLoading === v.id"
+              @click="playSample(v.id)"
+            >
+              {{ samplePlaying === v.id ? "停止原声" : "原声样本" }}
+            </el-button>
+          </li>
+        </ul>
+      </section>
+
+      <template v-if="isZonosClone">
+        <section class="card">
+          <h3>参考音频</h3>
+          <p class="hint">
+            建议 10–30 秒本人清晰说话（实测 6 秒可用）。支持 mp3 / wav / m4a，入库自动转 24 kHz 单声道。
+          </p>
+          <div
+            class="ref-drop"
+            :class="{ over: dragOver, done: !!refName }"
+            @dragover.prevent="dragOver = true"
+            @dragleave.prevent="dragOver = false"
+            @drop.prevent="onDomDrop"
+            v-loading="uploadingRef"
+            element-loading-text="转码入库中…"
+          >
+            <template v-if="!refName">把参考音频拖到这里（mp3 / wav / m4a）</template>
+            <template v-else>
+              已入库：{{ refName }}<template v-if="refDuration">（{{ refDuration.toFixed(1) }} 秒）</template>，重新拖入可替换
+            </template>
+          </div>
+        </section>
+
+        <section class="card consent-card">
+          <h3>声音授权确认</h3>
+          <el-checkbox
+            :model-value="consent"
+            :disabled="consentLoading"
+            @change="toggleConsent"
+          >
+            我确认参考音频为<strong>本人声音，或已获得声音本人授权</strong>，允许课影使用该音色克隆生成课程视频（合规必勾，不勾选无法试听或生成）。
+          </el-checkbox>
+        </section>
+      </template>
+
+      <section class="card">
+        <h3>试听当前配置</h3>
+        <p class="hint">
+          <template v-if="isZonosClone">
+            用固定{{ zonosLanguageLabel(zonosLanguage) }}示例句克隆当前参考音频，确认声音效果。需先上传参考音频并勾选声音授权。
+          </template>
+          <template v-else>
+            用固定{{ zonosLanguageLabel(zonosLanguage) }}示例句合成，确认「{{ selectedZonosVoiceLabel }}」的音色效果。
+          </template>
+        </p>
+        <el-button
+          :loading="previewing"
+          :disabled="!canPreview || engineSaving"
+          @click="listenPreview"
+        >
+          试听当前配置
+        </el-button>
+        <div v-if="previewUrl" class="preview-audio">
+          <div class="preview-text">「{{ previewText }}」</div>
+          <audio :src="previewUrl" controls />
+        </div>
+      </section>
+    </template>
 
     <template v-if="engine === 'mimo'">
       <section class="card">
@@ -373,7 +720,7 @@ async function toggleConsent(value: boolean) {
       </section>
     </template>
 
-    <template v-else>
+    <template v-else-if="engine === 'edge'">
       <section class="card">
         <h3>Edge 音色</h3>
         <p class="hint">选择微软 Edge 朗读的预置音色；无需 Key、无需声音授权。</p>
@@ -400,7 +747,15 @@ async function toggleConsent(value: boolean) {
     </template>
 
     <div class="footer-row">
-      <span class="footer-hint" :class="{ done: engine === 'mimo' && remaining === 0 }">
+      <span
+        class="footer-hint"
+        :class="{
+          done:
+            (engine === 'mimo' && remaining === 0) ||
+            (engine === 'zonos' && zonosReady) ||
+            engine === 'edge',
+        }"
+      >
         {{ footerHint }}
       </span>
       <el-button type="primary" :disabled="engineSaving" @click="emit('next')">
@@ -448,6 +803,57 @@ async function toggleConsent(value: boolean) {
 }
 .edge-note {
   margin: 10px 0 0;
+}
+.voice-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+}
+.voice-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--cc-border, #e5eaf2);
+  border-radius: 8px;
+  background: #fbfcfe;
+  transition: border-color 0.15s, background 0.15s;
+}
+.voice-item.selected {
+  border-color: var(--el-color-primary, #2b6de5);
+  background: var(--el-color-primary-light-9, #ebf1fd);
+}
+.voice-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+}
+.voice-select:disabled {
+  cursor: default;
+}
+.voice-select strong {
+  font-size: 13px;
+  color: var(--cc-text, #1f2633);
+}
+.voice-select span {
+  font-size: 12px;
+  color: var(--cc-muted, #5f6b7d);
+}
+.voice-item :deep(.el-button) {
+  flex-shrink: 0;
 }
 
 /* ---------- 生成前检查 ---------- */

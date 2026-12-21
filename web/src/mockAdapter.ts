@@ -13,7 +13,10 @@ import {
   MOCK_REF_AUDIO,
   MOCK_SCRIPT_PAGES,
   MOCK_SLIDES,
+  MOCK_TTS_PREFERENCE,
+  MOCK_VOICE_PREVIEW_TEXT,
   mockMattePreview,
+  mockReferenceSample,
   mockWavDataUrl,
   type MockProgressStep,
 } from "./mockFixtures";
@@ -122,18 +125,31 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
     case "voice_configure": {
       const hasKey = !!args?.apiKey;
       const hasAudio = !!args?.audioPath;
-      const hasPreference = !!args?.engine || !!args?.edgeVoice;
+      const hasPreference =
+        !!args?.engine ||
+        !!args?.edgeVoice ||
+        !!args?.zonosMode ||
+        !!args?.zonosVoice ||
+        !!args?.zonosLanguage;
       if (!hasKey && !hasAudio && !hasPreference) {
         fail("invalid_argument", "voice_configure 需要 API Key、参考音频或配音方式至少其一");
       }
+      const language = args?.zonosLanguage === "en" ? "en" : "zh";
+      const engine =
+        args?.engine === "zonos" || args?.engine === "edge" || args?.engine === "mimo"
+          ? args.engine
+          : MOCK_TTS_PREFERENCE.engine;
       return {
         ok: true,
         api_key_stored: hasKey,
         audio: hasAudio ? MOCK_REF_AUDIO : null,
         consent: true,
         tts: {
-          engine: args?.engine === "edge" ? "edge" : "mimo",
+          engine,
           edge_voice: args?.edgeVoice === "yunxi" ? "yunxi" : "xiaoxiao",
+          zonos_mode: args?.zonosMode === "clone" ? "clone" : "preset",
+          zonos_voice: args?.zonosVoice || (language === "en" ? "imogen" : "meilin"),
+          zonos_language: language,
         },
       } as T;
     }
@@ -143,13 +159,21 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
         has_key: false,
         ref_audio: MOCK_REF_AUDIO,
         consent: true,
-        tts: { engine: "mimo", edge_voice: "xiaoxiao" },
+        tts: { ...MOCK_TTS_PREFERENCE },
       } as T;
+    case "voice_reference_sample": {
+      const voice = String(args?.voice || "");
+      if (!voice) {
+        fail("invalid_argument", "voice_reference_sample 需要 voice");
+      }
+      const language = voice === "meilin" || voice === "haoran" ? "zh" : "en";
+      return mockReferenceSample(voice, language) as T;
+    }
     case "voice_preview":
       await sleep(900);
       return {
         ok: true,
-        text: "大家好，欢迎来到我的课程，这就是我克隆出来的声音。",
+        text: MOCK_VOICE_PREVIEW_TEXT,
         path_abs: mockWavDataUrl(),
         duration_sec: 2.0,
         sample_rate: 24000,

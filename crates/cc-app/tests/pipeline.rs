@@ -720,8 +720,7 @@ fn real_mimo_full_generate() {
         &id,
         None,
         Some(ref_src.to_str().unwrap()),
-        None,
-        None,
+        cc_core::command::voice::PreferencePatch::default(),
     )
     .unwrap();
 

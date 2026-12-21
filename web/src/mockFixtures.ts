@@ -5,7 +5,7 @@
  * shell. Nothing here is authoritative; the adapter only replays these values.
  */
 
-import type { Layout, ProjectEntry, ProgressEvent } from "./types";
+import type { Layout, ProjectEntry, ProgressEvent, TtsPreference } from "./types";
 
 export function mockThumb(i: number, n: number): string {
   const hue = Math.round((i / Math.max(n, 1)) * 360);
@@ -102,6 +102,33 @@ export const MOCK_REF_AUDIO = {
   sample_rate: 24000,
   channels: 1,
 };
+
+/** New-project default preference (same shape cc-core `voice_status` returns). */
+export const MOCK_TTS_PREFERENCE: TtsPreference = {
+  engine: "zonos",
+  edge_voice: "xiaoxiao",
+  zonos_mode: "preset",
+  zonos_voice: "meilin",
+  zonos_language: "zh",
+};
+
+/** Sample sentence shown by the mock `voice_preview` (ZONOS Chinese default). */
+export const MOCK_VOICE_PREVIEW_TEXT =
+  "大家好，欢迎来到我的课程，现在为你试听本地语音合成的效果。";
+
+/** Fixture for `voice_reference_sample`: a playable wav data URL per preset voice. */
+export function mockReferenceSample(voice: string, language: string) {
+  return {
+    ok: true,
+    voice,
+    language,
+    path: `gguf/voices/mock/${voice}.wav`,
+    path_abs: `mock://voices/${voice}.wav`,
+    mime: "audio/wav",
+    bytes: 96044,
+    data_url: mockWavDataUrl(),
+  };
+}
 
 /** One replayed progress event; the fixture owns the delay before it fires. */
 export interface MockProgressStep {

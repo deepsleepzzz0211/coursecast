@@ -352,6 +352,44 @@ impl ZonosVoice {
             _ => ZonosLanguage::En,
         }
     }
+
+    /// Relative path of the voice's original reference sample inside the model cache.
+    /// These clips are part of the fixed model manifest and can be played directly
+    /// without running synthesis.
+    pub fn sample_file(self) -> &'static str {
+        match self {
+            ZonosVoice::Meilin => "gguf/voices/Mandarin Chinese/Meilin_zh-energetic_F_1.wav",
+            ZonosVoice::Haoran => "gguf/voices/Mandarin Chinese/Haoran_zh-energetic_M_1.mp3",
+            ZonosVoice::Cillian => "gguf/voices/English/Cillian_en-Irish_M_1.wav",
+            ZonosVoice::Imogen => "gguf/voices/English/Imogen_en-British_F_1.wav",
+            ZonosVoice::Jett => "gguf/voices/English/Jett_en-energetic_M_1.wav",
+            ZonosVoice::Morgana => "gguf/voices/English/Morgana_en-witch_F_1.mp3",
+            ZonosVoice::Rupert => "gguf/voices/English/Rupert_en-British_M_1.wav",
+            ZonosVoice::Sakura => "gguf/voices/English/Sakura_en-anime_F_1.wav",
+            ZonosVoice::Savannah => "gguf/voices/English/Savannah_en-American_F_1.mp3",
+            ZonosVoice::Thaddeus => "gguf/voices/English/Thaddeus_en-announcervoice_M_1.mp3",
+            ZonosVoice::Willow => "gguf/voices/English/Willow_en-asrm_F_1.wav",
+            ZonosVoice::Wyatt => "gguf/voices/English/Wyatt_en-American_M_1.ogg",
+        }
+    }
+
+    /// MIME type of [`ZonosVoice::sample_file`].
+    pub fn sample_mime(self) -> &'static str {
+        match self {
+            ZonosVoice::Meilin
+            | ZonosVoice::Cillian
+            | ZonosVoice::Imogen
+            | ZonosVoice::Jett
+            | ZonosVoice::Rupert
+            | ZonosVoice::Sakura
+            | ZonosVoice::Willow => "audio/wav",
+            ZonosVoice::Wyatt => "audio/ogg",
+            ZonosVoice::Haoran
+            | ZonosVoice::Morgana
+            | ZonosVoice::Savannah
+            | ZonosVoice::Thaddeus => "audio/mpeg",
+        }
+    }
 }
 
 impl std::str::FromStr for ZonosVoice {
@@ -636,6 +674,30 @@ mod tests {
                 .count(),
             10
         );
+    }
+
+    #[test]
+    fn every_voice_sample_clip_is_part_of_the_pinned_model_manifest() {
+        for voice in ZonosVoice::ALL {
+            let sample = voice.sample_file();
+            assert!(
+                crate::zonos_model::MODEL_FILES
+                    .iter()
+                    .any(|file| file.path == sample),
+                "{} sample `{sample}` must be a pinned manifest file",
+                voice.as_str()
+            );
+            assert!(
+                sample.ends_with(match voice.sample_mime() {
+                    "audio/wav" => ".wav",
+                    "audio/mpeg" => ".mp3",
+                    "audio/ogg" => ".ogg",
+                    other => panic!("unexpected mime {other}"),
+                }),
+                "{} mime must match its sample extension",
+                voice.as_str()
+            );
+        }
     }
 
     #[test]

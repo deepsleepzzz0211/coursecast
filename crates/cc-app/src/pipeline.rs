@@ -32,21 +32,15 @@ pub fn voice_configure_impl(
     project_id: &str,
     api_key: Option<&str>,
     audio_path: Option<&str>,
-    engine: Option<cc_core::TtsEngineKind>,
-    edge_voice: Option<cc_core::EdgeVoice>,
+    preference: cc_core::command::voice::PreferencePatch,
 ) -> Result<Value> {
-    cc_core::command::voice::configure(
-        data_dir,
-        project_id,
-        api_key,
-        audio_path,
-        None,
-        cc_core::command::voice::PreferencePatch {
-            engine,
-            edge_voice,
-            ..Default::default()
-        },
-    )
+    cc_core::command::voice::configure(data_dir, project_id, api_key, audio_path, None, preference)
+}
+
+/// Play a ZONOS preset voice's original reference clip (reads the local model cache
+/// file only; never starts the server or runs synthesis).
+pub fn voice_reference_sample_impl(voice: cc_core::ZonosVoice) -> Result<Value> {
+    cc_core::command::voice::reference_sample(voice)
 }
 
 /// Step 4 read side. `has_key` is presence only — the key itself never crosses this

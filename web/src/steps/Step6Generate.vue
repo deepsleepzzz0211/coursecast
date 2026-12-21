@@ -378,6 +378,14 @@ function segStateLabel(state: string): string {
       class="banner"
     />
     <el-alert
+      v-if="wizard.engine === 'zonos' && wizard.zonosMode === 'clone' && !wizard.consent"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="本地 ZONOS 克隆尚未勾选《声音授权确认》：请回第 4 步勾选，或改用预置音色 / Edge 朗读"
+      class="banner"
+    />
+    <el-alert
       v-if="!wizard.hasPerson"
       type="error"
       show-icon
