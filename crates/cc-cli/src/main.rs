@@ -73,11 +73,12 @@ enum Cmd {
         json: bool,
     },
     /// Synthesize per-page audio into work/audio/slide_NNN.wav (TTS engine stage; the
-    /// deterministic fake engine is the default. `--engine mimo` runs the real MiMo
-    /// voiceclone client and falls back down the degradation chain (ticket 06:
-    /// MiMo → edge-tts → Windows SAPI, 无 Key/不可用时自动滑落), `--engine edge`
-    /// starts at the Edge read-aloud level (ticket 07, 非官方接口被阻断时自动滑落
-    /// 到 SAPI), `--engine sapi` asks for the offline bottom level directly)
+    /// deterministic fake engine is the default. `--engine zonos` runs the local
+    /// ZONOS3-Mini engine using the project's preset/clone preference and falls back only
+    /// to offline SAPI when the model is ready but the service fails. `--engine mimo`
+    /// runs the MiMo voiceclone client with fallback chain MiMo → edge-tts → Windows
+    /// SAPI. `--engine edge` starts at the Edge read-aloud level and falls back to SAPI.
+    /// `--engine sapi` asks for the offline bottom level directly)
     #[command(name = "voice_synthesize")]
     VoiceSynthesize {
         #[arg(long)]
@@ -95,8 +96,9 @@ enum Cmd {
         json: bool,
     },
     /// Configure the voice: transcode the reference recording to 24kHz mono wav at
-    /// source/voice_ref.wav and/or store the MiMo API key in the OS credential store
-    /// (the key never appears in project.json, logs or this command's output)
+    /// source/voice_ref.wav, store the MiMo API key in the OS credential store (the key
+    /// never appears in project.json, logs or this command's output), and/or persist the
+    /// voice preference (`zonos`/`mimo`/`edge` plus ZONOS preset/clone options)
     #[command(name = "voice_configure")]
     VoiceConfigure {
         #[arg(long)]
@@ -128,7 +130,8 @@ enum Cmd {
         json: bool,
     },
     /// 《声音授权确认》: read, grant (--grant) or revoke (--revoke) the voice-clone
-    /// acknowledgement. Voice cloning (engine `mimo`) refuses to run without it.
+    /// acknowledgement. Voice cloning (engine `mimo` or ZONOS clone mode) refuses to run
+    /// without it.
     #[command(name = "voice_consent")]
     VoiceConsent {
         #[arg(long)]

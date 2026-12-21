@@ -128,7 +128,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "voice_configure",
-            description: "配置声音：参考音频转码为 24kHz 单声道 wav 入库，把 MiMo API Key 存入 Windows 凭据管理器（密钥绝不回显），和/或记录《声音授权确认》（consent）。克隆引擎 mimo 在未确认时会拒绝合成",
+            description: "配置声音：参考音频转码为 24kHz 单声道 wav 入库，把 MiMo API Key 存入 Windows 凭据管理器（密钥绝不回显），记录《声音授权确认》（consent），并持久化引擎偏好（zonos 含预置/克隆、音色与语言）。克隆引擎 mimo 或 zonos 克隆模式在未确认时会拒绝合成",
             schema: schema(
                 json!({
                     "project_id": prop("string", "项目 ID"),
@@ -146,7 +146,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "voice_synthesize",
-            description: "按页合成语音到 work/audio/slide_NNN.wav（输入指纹幂等：相同输入已合成页自动跳过；失败页单独可重试）",
+            description: "按页合成语音到 work/audio/slide_NNN.wav（输入指纹幂等：相同输入已合成页自动跳过；失败页单独可重试；ZONOS 在模型就绪但服务失败时仅降级离线 SAPI 并记录 fallback）",
             schema: schema(
                 json!({
                     "project_id": prop("string", "项目 ID"),
