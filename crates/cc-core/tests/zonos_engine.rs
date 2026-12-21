@@ -901,6 +901,22 @@ fn zonos_preview_failure_is_returned_without_sapi_fallback() {
 }
 
 #[test]
+fn page_timeout_scales_with_internal_chunk_count() {
+    let engine = ZonosEngine::new(
+        "http://127.0.0.1:1",
+        ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::Zh, ZonosVoice::Meilin),
+    );
+    let base = std::time::Duration::from_secs(120);
+    assert_eq!(engine.page_timeout(base, &request("短句。")), base);
+    let long = "这是一个很长的句子。".repeat(60);
+    let scaled = engine.page_timeout(base, &request(&long));
+    assert!(
+        scaled >= base * 3 && scaled < base * 4,
+        "600 chars -> 3 chunks, timeout must cover every chunk: {scaled:?}"
+    );
+}
+
+#[test]
 fn catalog_contains_exactly_the_twelve_zh_en_voices() {
     let names: Vec<&str> = ZonosVoice::ALL.iter().map(|v| v.as_str()).collect();
     assert_eq!(

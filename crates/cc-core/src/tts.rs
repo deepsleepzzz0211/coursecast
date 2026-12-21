@@ -50,6 +50,16 @@ pub trait TtsEngine: Send + Sync {
     fn requires_voice_clone_consent(&self) -> bool {
         false
     }
+    /// Request-layer timeout for one full page call. Engines that issue several bounded
+    /// upstream requests per page (ZONOS chunks) scale the configured per-request timeout
+    /// so a long page is not abandoned between chunks.
+    fn page_timeout(
+        &self,
+        configured: std::time::Duration,
+        _request: &TtsRequest,
+    ) -> std::time::Duration {
+        configured
+    }
 }
 
 /// Deterministic offline engine: sine wav whose duration scales with text length and

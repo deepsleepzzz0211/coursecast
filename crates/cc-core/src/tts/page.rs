@@ -135,7 +135,8 @@ fn synthesize_with_retry(
                 "第 {page} 页重试前检测到已落盘产物 {artifact_rel}，但无法确认其对应本次输入；重试可能重复计费"
             ));
         }
-        match call_with_timeout(engine, request, options.page_timeout) {
+        let timeout = engine.page_timeout(options.page_timeout, request);
+        match call_with_timeout(engine, request, timeout) {
             Ok(bytes) => return Ok(bytes),
             // auth failure never heals within a run — retrying would only repeat the 401
             Err(err @ Error::TtsUnauthorized { .. }) => return Err(err),
@@ -714,5 +715,49 @@ mod tests {
         ));
         assert_eq!(project.stage, Stage::TtsRunning);
         assert!(synthesis.entered_running());
+    }
+
+    struct SlowScaledEngine;
+
+    impl TtsEngine for SlowScaledEngine {
+        fn name(&self) -> &'static str {
+            "slow-scaled"
+        }
+
+        fn model(&self) -> String {
+            "slow-scaled".to_string()
+        }
+
+        fn synthesize(&self, _request: &TtsRequest) -> Result<Vec<u8>> {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            Ok(crate::wav::encode_mono_pcm16(24_000, &vec![0i16; 24_000]))
+        }
+
+        fn page_timeout(
+            &self,
+            configured: std::time::Duration,
+            _request: &TtsRequest,
+        ) -> std::time::Duration {
+            configured * 10
+        }
+    }
+
+    #[test]
+    fn engine_page_timeout_scaling_extends_the_request_layer_deadline() {
+        let (_data, mut project, dir) = project_at(Stage::Parsed);
+        let options = SynthesisOptions {
+            page_timeout: std::time::Duration::from_millis(20),
+            max_attempts: 1,
+        };
+        let chain: Vec<Arc<dyn TtsEngine>> = vec![Arc::new(SlowScaledEngine)];
+        let ref_path = dir.join("source/voice_ref.wav");
+        let mut synthesis = PageSynthesis::new(&dir, &options, &ref_path, "none", &chain, vec![]);
+
+        assert!(matches!(
+            synthesis
+                .synthesize(&mut project, 1, "slow but scaled")
+                .unwrap(),
+            PageOutcome::Generated(_)
+        ));
     }
 }

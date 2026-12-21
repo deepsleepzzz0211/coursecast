@@ -33,6 +33,14 @@ impl TtsEngine for CountingTts {
         self.inner.requires_voice_clone_consent()
     }
 
+    fn page_timeout(
+        &self,
+        configured: std::time::Duration,
+        request: &TtsRequest,
+    ) -> std::time::Duration {
+        self.inner.page_timeout(configured, request)
+    }
+
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         let bytes = self.inner.synthesize(request)?;
         (self.on_page)();

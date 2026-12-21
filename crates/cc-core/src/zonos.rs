@@ -591,6 +591,11 @@ impl TtsEngine for ZonosEngine {
         matches!(self.config.mode, ZonosMode::Clone)
     }
 
+    fn page_timeout(&self, configured: Duration, request: &TtsRequest) -> Duration {
+        let chunks = split_text_chunks(&request.text).len().max(1) as u32;
+        configured.saturating_mul(chunks)
+    }
+
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         self.ensure_model_ready()?;
         let reference_base64 = match self.config.mode {
