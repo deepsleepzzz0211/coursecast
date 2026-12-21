@@ -7,9 +7,9 @@
 use cc_core::command::voice::{self, VOICE_PREVIEW_WAV};
 use cc_core::zonos_model::{TEST_MODEL_READY_ENV, ZONOS_MODEL_DIR_ENV};
 use cc_core::{
-    build_fallback_chain_with_zonos, create_project, load_project, save_project, synthesize_pages,
-    SapiEngine, Stage, SynthesisOptions, TtsEngine, TtsEngineKind, TtsRequest, ZonosConfig,
-    ZonosEngine,
+    build_fallback_chain_with_zonos, create_project, load_project, save_project, set_voice_consent,
+    synthesize_pages, SapiEngine, Stage, SynthesisOptions, TtsEngine, TtsEngineKind, TtsRequest,
+    ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice,
 };
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -432,6 +432,97 @@ fn construction_fallback_event_is_persisted_even_when_all_pages_are_skipped() {
     assert_eq!(second.fallbacks, vec![event]);
     let (project, _) = load_project(&data_dir, &id).unwrap();
     assert_eq!(project.fallbacks, second.fallbacks);
+}
+
+#[test]
+fn clone_without_reference_audio_refuses_without_sapi_fallback_or_server_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    set_voice_consent(&dir, true.into()).unwrap();
+
+    // Valid consent, clone mode, but no source/voice_ref.wav: the shared command must
+    // fail with a structured precondition error and never slide to SAPI or call HTTP.
+    let chain = cc_core::FallbackChain {
+        engines: vec![
+            Arc::new(ZonosEngine::new(
+                "http://127.0.0.1:1",
+                ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::Zh, ZonosVoice::Meilin),
+            )),
+            Arc::new(SapiEngine::new()),
+        ],
+        events: Vec::new(),
+    };
+    let err =
+        voice::synthesize_with_chain(&data_dir, &id, &chain, None, &SynthesisOptions::default())
+            .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(
+        err.to_string().contains("参考音频") && err.to_string().contains("source/voice_ref.wav"),
+        "{err}"
+    );
+    assert!(
+        !dir.join("work/audio/slide_001.wav").exists(),
+        "missing reference audio must not land a SAPI fallback artifact"
+    );
+    assert!(
+        !dir.join("work/audio/slide_001.wav.tmp").exists(),
+        "missing reference audio must not leave a partial artifact"
+    );
+    let (project, _) = load_project(&data_dir, &id).unwrap();
+    assert!(
+        project.fallbacks.is_empty(),
+        "a local precondition failure is not a service fallback: {:?}",
+        project.fallbacks
+    );
+}
+
+#[test]
+fn clone_consent_gate_survives_zonos_construction_fallback_to_sapi() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (mut project, pdir) = load_project(&data_dir, &id).unwrap();
+    project.tts.zonos_mode = ZonosMode::Clone;
+    save_project(&project, &pdir).unwrap();
+
+    // What the chain builder returns when a ready model's server cannot start:
+    // only SAPI plus a construction-time zonos -> sapi event, with no ZONOS engine
+    // left in `engines` to advertise requires_voice_clone_consent().
+    let chain = cc_core::FallbackChain {
+        engines: vec![Arc::new(SapiEngine::new())],
+        events: vec![cc_core::FallbackEvent {
+            from: "zonos".into(),
+            to: "sapi".into(),
+            reason: "engine `zonos` failed: service startup failed".into(),
+        }],
+    };
+    let err =
+        voice::synthesize_with_chain(&data_dir, &id, &chain, None, &SynthesisOptions::default())
+            .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(err.to_string().contains("声音授权确认"), "{err}");
+    let err = voice::preview_chain(&data_dir, &id, &chain).unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(err.to_string().contains("声音授权确认"), "{err}");
+    assert!(!dir.join("work/audio").exists());
+    assert!(!dir.join(VOICE_PREVIEW_WAV).exists());
+
+    // After consent, the same degraded chain synthesizes through SAPI and records
+    // the construction-time fallback event in both report and project.json; preview
+    // still surfaces the original ZONOS failure instead of playing SAPI.
+    set_voice_consent(&dir, true.into()).unwrap();
+    let err = voice::preview_chain(&data_dir, &id, &chain).unwrap_err();
+    assert_eq!(err.code(), "engine_error", "{err}");
+    assert!(!dir.join(VOICE_PREVIEW_WAV).exists());
+    let report =
+        voice::synthesize_with_chain(&data_dir, &id, &chain, None, &SynthesisOptions::default())
+            .unwrap();
+    assert_eq!(report.generated, vec![1]);
+    assert_eq!(report.fallbacks, chain.events);
+    let (project, _) = load_project(&data_dir, &id).unwrap();
+    assert_eq!(project.fallbacks, chain.events);
+    assert!(dir.join("work/audio/slide_001.wav").is_file());
 }
 
 #[test]

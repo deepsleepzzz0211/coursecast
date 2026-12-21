@@ -187,7 +187,7 @@ async fn clone_mode_without_reference_audio_fails_before_any_http_request() {
     ));
     assert!(engine.requires_voice_clone_consent());
     let err = synthesize(&engine, &request("第一页")).unwrap_err();
-    assert_eq!(err.code(), "engine_error");
+    assert_eq!(err.code(), "invalid_argument");
     let message = err.to_string();
     assert!(
         message.contains("参考音频") && message.contains("source/voice_ref.wav"),

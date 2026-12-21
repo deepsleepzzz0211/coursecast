@@ -602,13 +602,14 @@ impl TtsEngine for ZonosEngine {
             ZonosMode::Preset => None,
             ZonosMode::Clone => {
                 let path = request.reference_audio.as_ref().ok_or_else(|| {
-                    failure(
-                        "ZONOS 克隆模式需要项目参考音频 source/voice_ref.wav（先运行 voice_configure --audio 并勾选《声音授权确认》）",
+                    Error::InvalidArgument(
+                        "ZONOS 克隆模式需要项目参考音频 source/voice_ref.wav（先运行 voice_configure --audio 并勾选《声音授权确认》）"
+                            .into(),
                     )
                 })?;
                 let bytes = std::fs::read(path).map_err(|e| {
-                    failure(format!(
-                        "cannot read reference audio {}: {e}",
+                    Error::InvalidArgument(format!(
+                        "无法读取 ZONOS 克隆参考音频 {}: {e}",
                         path.display()
                     ))
                 })?;

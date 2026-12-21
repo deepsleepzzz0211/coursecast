@@ -13,7 +13,7 @@
 use cc_app::commands::create_project_impl;
 use cc_app::pipeline::*;
 use cc_core::error::Error;
-use cc_core::{FakeMatteEngine, FakeTtsEngine, FallbackChain, MatteEngine};
+use cc_core::{FakeMatteEngine, FakeTtsEngine, FallbackChain, MatteEngine, TtsEngine, TtsRequest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -404,8 +404,57 @@ fn dir_has_film(data_dir: &Path, id: &str) -> bool {
         .is_file()
 }
 
+/// Offline engine double that advertises the clone-consent requirement, so generate's
+/// oracle can be tested without a network engine or stored credentials.
+struct CloneConsentFake {
+    inner: FakeTtsEngine,
+}
+
+impl TtsEngine for CloneConsentFake {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+
+    fn requires_voice_clone_consent(&self) -> bool {
+        true
+    }
+
+    fn synthesize(&self, request: &TtsRequest) -> cc_core::error::Result<Vec<u8>> {
+        self.inner.synthesize(request)
+    }
+}
+
 #[test]
-fn generate_refuses_without_the_voice_consent_acknowledgement() {
+fn generate_preset_chain_runs_without_the_voice_consent_acknowledgement() {
+    let tmp = tempdir().unwrap();
+    let v = create_project_impl(tmp.path(), "预置免授权", Some("1920x1080")).unwrap();
+    let id = v["project_id"].as_str().unwrap().to_string();
+    let dir = tmp.path().join("projects").join(&id);
+    cc_app::commands::slide_render_impl(tmp.path(), &id, fixture_pdf().to_str().unwrap()).unwrap();
+    cc_app::commands::script_set_impl(tmp.path(), &id, &["a".into(), "b".into()]).unwrap();
+    make_person_video(&dir);
+
+    let v = generate_ok(
+        tmp.path(),
+        &id,
+        true,
+        &mut FakeMatteEngine::new(),
+        collector().1,
+    );
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        voice_consent_get_impl(tmp.path(), &id).unwrap()["granted"],
+        false,
+        "preset synthesis must not record or require voice consent"
+    );
+}
+
+#[test]
+fn generate_refuses_clone_chain_without_the_voice_consent_acknowledgement() {
     let tmp = tempdir().unwrap();
     let v = create_project_impl(tmp.path(), "合规测试", Some("1920x1080")).unwrap();
     let id = v["project_id"].as_str().unwrap().to_string();
@@ -415,7 +464,9 @@ fn generate_refuses_without_the_voice_consent_acknowledgement() {
     make_person_video(&dir);
 
     let err = {
-        let chain = FallbackChain::single(Arc::new(FakeTtsEngine::new()));
+        let chain = FallbackChain::single(Arc::new(CloneConsentFake {
+            inner: FakeTtsEngine::new(),
+        }));
         generate_impl(
             tmp.path(),
             &id,
@@ -427,6 +478,7 @@ fn generate_refuses_without_the_voice_consent_acknowledgement() {
         )
         .unwrap_err()
     };
+    assert_eq!(err.code(), "invalid_argument", "{err}");
     assert!(err.to_string().contains("声音授权确认"), "{err}");
     assert!(!dir.join("work/audio").exists(), "未授权不得产生任何合成");
 

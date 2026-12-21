@@ -90,14 +90,11 @@ pub fn synthesize_with_chain_locked(
     pages: Option<&str>,
     options: &SynthesisOptions,
 ) -> Result<SynthesisReport> {
-    let (_, dir) = load_project(data_dir, project_id)?;
+    let (project, dir) = load_project(data_dir, project_id)?;
     // 合规门：真正会走克隆引擎（MiMo 有 Key 时才在链里；ZONOS 克隆按引擎模式判定）
-    // 之前必须有《声音授权确认》；预置合成不需要授权。
-    if chain
-        .engines
-        .iter()
-        .any(|e| e.requires_voice_clone_consent())
-    {
+    // 之前必须有《声音授权确认》；ZONOS 克隆即使构造失败只剩 SAPI 降级也要先授权；
+    // 预置合成不需要授权。
+    if chain_requires_clone_consent(&project, chain) {
         require_voice_clone_consent(&dir)?;
     }
     synthesize_pages_locked(data_dir, project_id, chain, pages, options)
@@ -174,6 +171,22 @@ impl PreferencePatch {
     }
 }
 
+/// True when the chain can speak with a cloned voice (MiMo or ZONOS clone). For a
+/// ZONOS clone project whose ZONOS engine failed during chain construction (leaving
+/// only the SAPI fallback plus a `from: zonos` event), the consent gate still applies:
+/// the user must authorise cloning before any clone run may degrade to SAPI.
+pub(crate) fn chain_requires_clone_consent(
+    project: &crate::Project,
+    chain: &FallbackChain,
+) -> bool {
+    chain
+        .engines
+        .iter()
+        .any(|engine| engine.requires_voice_clone_consent())
+        || (project.tts.zonos_mode == ZonosMode::Clone
+            && chain.events.iter().any(|event| event.from == "zonos"))
+}
+
 /// Build the fallback chain from the project's persisted voice preference (ZONOS,
 /// MiMo clone or Edge preset). App generate/preview use this; CLI/MCP explicit
 /// `engine` overrides still go through `runtime::tts_chain`.
@@ -215,6 +228,16 @@ pub fn configure(
     }
     let (mut project, dir) = load_project(data_dir, project_id)?;
     let mut audio_info = None;
+    if let (Some(language), Some(voice)) = (preference.zonos_language, preference.zonos_voice) {
+        if voice.language() != language {
+            return Err(Error::InvalidArgument(format!(
+                "ZONOS 音色 `{}` 不支持语言 `{}`（该音色对应 `{}`）",
+                voice.as_str(),
+                language.as_str(),
+                voice.language().as_str()
+            )));
+        }
+    }
     if let Some(a) = audio_path {
         audio_info = Some(configure_reference_audio(
             data_dir,
@@ -375,11 +398,7 @@ fn zonos_chain_error(reason: &str) -> Error {
 /// gate; ZONOS preset preview needs none.
 pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
-    if chain
-        .engines
-        .iter()
-        .any(|e| e.requires_voice_clone_consent())
-    {
+    if chain_requires_clone_consent(&project, chain) {
         require_voice_clone_consent(&dir)?;
     }
     let zonos_chain = chain.engines.iter().any(|e| e.name() == "zonos")
@@ -437,9 +456,17 @@ fn preview_result(project_id: &str, dir: &Path, text: &str, bytes: &[u8]) -> Res
     }))
 }
 
+fn granted_consent_next(project: &crate::Project) -> String {
+    next_for_engine(Some(match project.tts.engine {
+        VoiceEngine::Zonos => TtsEngineKind::Zonos,
+        VoiceEngine::Mimo => TtsEngineKind::Mimo,
+        VoiceEngine::Edge => TtsEngineKind::Edge,
+    }))
+}
+
 /// Record or revoke the voice-clone acknowledgement.
 pub fn consent_set(data_dir: &Path, project_id: &str, decision: ConsentDecision) -> Result<Value> {
-    let (_project, dir) = load_project(data_dir, project_id)?;
+    let (project, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
     set_voice_consent(&dir, decision)?;
     let granted = decision == ConsentDecision::Grant;
@@ -448,16 +475,16 @@ pub fn consent_set(data_dir: &Path, project_id: &str, decision: ConsentDecision)
         "project_id": project_id,
         "granted": granted,
         "next": if granted {
-            "运行 voice_synthesize --engine mimo 合成各页音频"
+            granted_consent_next(&project)
         } else {
-            "请先勾选《声音授权确认》再合成"
+            "请先勾选《声音授权确认》再合成".to_string()
         },
     }))
 }
 
 /// Read the voice-clone acknowledgement.
 pub fn consent_get(data_dir: &Path, project_id: &str) -> Result<Value> {
-    let (_project, dir) = load_project(data_dir, project_id)?;
+    let (project, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire_shared(&dir)?;
     let granted = voice_consent_granted(&dir);
     Ok(json!({
@@ -465,9 +492,9 @@ pub fn consent_get(data_dir: &Path, project_id: &str) -> Result<Value> {
         "project_id": project_id,
         "granted": granted,
         "next": if granted {
-            "运行 voice_synthesize --engine mimo 合成各页音频"
+            granted_consent_next(&project)
         } else {
-            "请先勾选《声音授权确认》再合成"
+            "请先勾选《声音授权确认》再合成".to_string()
         },
     }))
 }
@@ -620,5 +647,45 @@ mod tests {
         assert_eq!(saved.tts.zonos_mode, ZonosMode::Clone);
         assert_eq!(saved.tts.zonos_voice, ZonosVoice::Haoran);
         assert_eq!(saved.tts.zonos_language, ZonosLanguage::Zh);
+    }
+
+    #[test]
+    fn configure_rejects_a_voice_language_mismatch_without_mutating_the_project() {
+        let tmp = TempDir::new().unwrap();
+        let id = project(&tmp);
+        let err = configure(
+            tmp.path(),
+            &id,
+            None,
+            None,
+            None,
+            PreferencePatch {
+                zonos_language: Some(ZonosLanguage::Zh),
+                zonos_voice: Some(ZonosVoice::Wyatt),
+                ..PreferencePatch::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{err}");
+        let (saved, _) = load_project(tmp.path(), &id).unwrap();
+        assert_eq!(saved.tts.zonos_language, ZonosLanguage::Zh);
+        assert_eq!(saved.tts.zonos_voice, ZonosVoice::Meilin);
+    }
+
+    #[test]
+    fn consent_next_names_the_projects_configured_engine() {
+        let tmp = TempDir::new().unwrap();
+        let id = project(&tmp);
+        let granted = consent_set(tmp.path(), &id, ConsentDecision::Grant).unwrap();
+        assert_eq!(granted["granted"], true);
+        assert!(
+            granted["next"]
+                .as_str()
+                .unwrap()
+                .contains("voice_synthesize（engine=zonos）"),
+            "{granted}"
+        );
+        let status = consent_get(tmp.path(), &id).unwrap();
+        assert_eq!(status["next"], granted["next"]);
     }
 }

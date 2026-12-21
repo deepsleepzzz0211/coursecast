@@ -4,8 +4,8 @@
 
 use crate::command::progress::{emit, ProgressSink};
 use crate::command::{person, render, voice};
-use crate::consent::voice_consent_granted;
-use crate::error::{Error, Result};
+use crate::consent::require_voice_clone_consent;
+use crate::error::Result;
 use crate::matte::MatteEngine;
 use crate::render::OUTPUT_MP4;
 use crate::tts::{FallbackChain, TtsEngine, TtsRequest};
@@ -133,16 +133,14 @@ pub fn generate(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
-    // 0. 合规门：未勾选《声音授权确认》不得生成。 One lock spans all four segments,
-    //    matching the original generate transaction; segment commands use their
-    //    lock-held forms.
+    // 0. 合规门：只有会走克隆引擎的链才要求《声音授权确认》，预置合成免授权。
+    //    One lock spans all four segments, matching the original generate transaction;
+    //    segment commands use their lock-held forms.
     let (_, lock_dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&lock_dir)?;
-    let (_, dir) = load_project(data_dir, project_id)?;
-    if !voice_consent_granted(&dir) {
-        return Err(Error::InvalidArgument(
-            "请先在「配置声音」一步勾选《声音授权确认》（本人声音或已获授权）后才能生成".into(),
-        ));
+    let (project, dir) = load_project(data_dir, project_id)?;
+    if voice::chain_requires_clone_consent(&project, chain) {
+        require_voice_clone_consent(&dir)?;
     }
     let page_total = script::read_script_pages(&dir).map(|p| p.len() as u32).ok();
 

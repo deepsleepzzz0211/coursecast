@@ -20,10 +20,13 @@ status/skip.
 `script_get` is a read, not an error: all shells return
 `{ok:true, exists, pages:[string]}` (missing script = `exists:false`, empty pages).
 The CLI/MCP default TTS preference is the offline `fake` engine for deterministic AI
-tooling; the app persists its choice in `project.json` `tts` (`mimo` clone or `edge`
-preset + `edge_voice`) and builds generate/preview chains from that preference via
-`command::voice::chain_for_project`. Shells parse engine names into
-`cc_core::TtsEngineKind` instead of comparing raw strings. Layout is persisted as free
+tooling; the app persists its preference in `project.json` `tts` (new projects default to
+local `zonos` preset with `zonos_mode`/`zonos_voice`/`zonos_language`; existing `mimo`/`edge`
+with `edge_voice` keep their behavior) and builds generate/preview chains from that
+preference via `command::voice::chain_for_project`. ZONOS model cache status/prepare live in
+`command::zonos_model`, and ZONOS runtime failures degrade only to offline `sapi` (never
+online `edge`). Shells parse engine names into `cc_core::TtsEngineKind` instead of comparing
+raw strings. Layout is persisted as free
 `x_pct`/`y_pct` (0–100 of remaining canvas space) + `width_pct` 5–40; legacy `position`
 presets remain readable and render unchanged. The browser mock
 (`web/src/mockAdapter.ts`) is a dev-only, stateless fixture replay, not authoritative.

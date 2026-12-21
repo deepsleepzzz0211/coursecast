@@ -143,6 +143,10 @@ fn synthesize_with_retry(
             // a 403 block is deterministic inside the token window; the engine already
             // did its one jittered clock-skew retry, the request layer must not hammer it
             Err(err @ Error::EngineBlocked { .. }) => return Err(err),
+            // missing local setup (e.g. clone reference audio) cannot heal by retrying
+            Err(err @ (Error::InvalidArgument(_) | Error::ModelNotReady { .. })) => {
+                return Err(err);
+            }
             Err(err) => last_err = Some(err),
         }
     }
@@ -426,8 +430,20 @@ impl<'a> PageSynthesis<'a> {
                 }
                 Err(err) => {
                     let is_auth = matches!(err, Error::TtsUnauthorized { .. });
+                    // A local setup precondition (missing clone reference audio, not-ready
+                    // model) is not a service failure: refuse instead of falling back to
+                    // another voice, and leave no partial artifact behind.
+                    let is_precondition =
+                        matches!(err, Error::InvalidArgument(_) | Error::ModelNotReady { .. });
                     let had_next = self.live.len() > 1;
                     attempts.push(format!("{}: {}", engine.name(), err));
+                    if is_precondition {
+                        project.fallbacks = self.fallbacks.clone();
+                        drop_stale_page(project, self.dir, page)?;
+                        project.fail(err.to_string())?;
+                        save_project(project, self.dir)?;
+                        return Ok(PageOutcome::Fatal(err));
+                    }
                     if had_next {
                         // slide down (ticket 06): the next level takes over, the slide is
                         // recorded for project.json and the CLI JSON hint field
