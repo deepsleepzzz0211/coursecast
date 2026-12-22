@@ -193,7 +193,7 @@ if [ ! -f "$DIST/ffmpeg.exe" ]; then
     --enable-demuxer=mov,mp4,m4a,mp3,wav,concat,image2 \
     --enable-indev=lavfi \
     --enable-muxer=mp4,mov,ipod,wav,image2,null \
-    --enable-filter=aresample,scale,pad,setsar,fps,fade,crop,format,geq,overlay,concat,afade,anull,anullsrc,aevalsrc,color,sine \
+    --enable-filter=aresample,scale,pad,setsar,fps,fade,crop,format,geq,overlay,concat,afade,anull,anullsrc,aevalsrc,color,sine,volume,alimiter,loudnorm,ebur128 \
     --enable-protocol=file,pipe
   $MAKE -j"$JOBS"
   cp ffmpeg.exe "$DIST/ffmpeg.exe"

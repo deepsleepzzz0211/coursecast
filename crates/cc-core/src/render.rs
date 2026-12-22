@@ -273,10 +273,11 @@ pub fn render_fingerprint(
     layout: &Layout,
     ffmpeg_version: &str,
     resolution: &str,
+    pip_source: &str,
 ) -> String {
     let canonical = format!(
         "cc-render/v1\ntimeline={timeline_fp}\nlayout={}\nffmpeg={ffmpeg_version}\n\
-         encode=v=libx264,preset=medium,crf=20,pix_fmt=yuv420p,c=a=aac,b=192k,fps=30\nres={resolution}",
+         encode=v=libx264,preset=medium,crf=20,pix_fmt=yuv420p,c=a=aac,b=192k,fps=30\nres={resolution}\npip={pip_source}",
         layout.canonical(),
     );
     stage::sha256_hex(canonical.as_bytes())
@@ -288,9 +289,10 @@ pub struct RenderSummary {
     pub output_path: String,
     pub total_sec: f64,
     pub turn_points_sec: Vec<f64>,
-    /// `alpha` (matted overlay) or `card` (matte skipped, original wrapped in a card).
+    /// `alpha` (matted overlay), `card` (matte skipped, original wrapped in a card)
+    /// or `none` (no person input: slides + voice only).
     pub pip_source: String,
-    /// Person input used, relative to the project directory.
+    /// Person input used, relative to the project directory (empty when `none`).
     pub person_input: String,
     pub layout: Layout,
     pub fingerprint: String,
@@ -357,7 +359,8 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
     let layout = load_layout(&dir.join(LAYOUT_TOML))?;
 
     // 5. person branch: matted alpha overlay, or card-wrapped original when matte
-    //    was skipped (alpha.mov absent). An alpha produced for a different clip must
+    //    was skipped (alpha.mov absent). With no person input at all the film is
+    //    slides + voice only (`none`). An alpha produced for a different clip must
     //    not be composited: newer matte records bind the source video's hash, so a
     //    mismatch falls back to the card. (Records without a video binding are
     //    hand-placed/legacy and stay trusted.)
@@ -368,33 +371,44 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
         }
         _ => true,
     };
-    let (pip_source, person_rel) = if dir.join(PERSON_ALPHA).is_file() && alpha_matches_video {
-        ("alpha", PERSON_ALPHA)
-    } else if dir.join(PERSON_SOURCE).is_file() {
-        ("card", PERSON_SOURCE)
-    } else if dir.join(PERSON_ALPHA).is_file() {
-        ("alpha", PERSON_ALPHA)
-    } else {
-        return Err(Error::PersonMissing {
-            alpha: PERSON_ALPHA.into(),
-            fallback: PERSON_SOURCE.into(),
-        });
-    };
+    let (pip_source, person_rel): (&str, Option<String>) =
+        if dir.join(PERSON_ALPHA).is_file() && alpha_matches_video {
+            ("alpha", Some(PERSON_ALPHA.to_string()))
+        } else if dir.join(PERSON_SOURCE).is_file() {
+            ("card", Some(PERSON_SOURCE.to_string()))
+        } else if dir.join(PERSON_ALPHA).is_file() {
+            ("alpha", Some(PERSON_ALPHA.to_string()))
+        } else {
+            ("none", None)
+        };
 
     // 6. canvas from the project resolution
     let (canvas_w, canvas_h) = parse_resolution(&project.resolution)?;
 
     // 7. fingerprint + ffmpeg version (both needed before the skip decision)
     let version = crate::ffmpeg::version()?;
-    let fingerprint = render_fingerprint(&timeline_fp, &layout, &version, &project.resolution);
+    let fingerprint = render_fingerprint(
+        &timeline_fp,
+        &layout,
+        &version,
+        &project.resolution,
+        pip_source,
+    );
 
     // 8. idempotent skip (ticket 10): the fingerprint covers timeline/layout/ffmpeg/
-    //    encode/res, but NOT the content of voice_full (a re-synthesized page can keep
-    //    every duration) or the person track — those ride in depends_on as content
-    //    hashes. final.mp4 must still match its record. An explicit retry from `failed`
-    //    never skips: the user asked this stage to run again.
+    //    encode/res/person-mode, but NOT the content of voice_full (a re-synthesized
+    //    page can keep every duration) or the person track — those ride in depends_on
+    //    as content hashes. final.mp4 must still match its record. An explicit retry
+    //    from `failed` never skips: the user asked this stage to run again.
     let voice_full_hash = stage::sha256_file(&dir.join(crate::timeline::VOICE_FULL))?;
-    let person_hash = stage::sha256_file(&dir.join(person_rel))?;
+    let person_hash = match &person_rel {
+        Some(rel) => Some(stage::sha256_file(&dir.join(rel))?),
+        None => None,
+    };
+    let mut content_deps: Vec<(&str, &str)> = vec![("voice_full", voice_full_hash.as_str())];
+    if let Some(hash) = person_hash.as_deref() {
+        content_deps.push(("person", hash));
+    }
     if project.stage != Stage::Failed
         && stage::verify(
             project,
@@ -403,10 +417,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
                 key: STAGE_KEY,
                 input_fingerprint: &fingerprint,
                 stage_deps: &[],
-                content_deps: &[
-                    ("voice_full", voice_full_hash.as_str()),
-                    ("person", person_hash.as_str()),
-                ],
+                content_deps: &content_deps,
             },
         )
     {
@@ -415,7 +426,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
             total_sec,
             turn_points_sec,
             pip_source: pip_source.into(),
-            person_input: person_rel.into(),
+            person_input: person_rel.clone().unwrap_or_default(),
             layout,
             fingerprint,
             skipped: true,
@@ -433,7 +444,14 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
 
     // 10. ffmpeg argv
     let args = build_args(
-        dir, canvas_w, canvas_h, &pages, total_sec, &layout, pip_source, person_rel,
+        dir,
+        canvas_w,
+        canvas_h,
+        &pages,
+        total_sec,
+        &layout,
+        pip_source,
+        person_rel.as_deref(),
     )?;
     fs::create_dir_all(dir.join("output"))?;
 
@@ -445,19 +463,22 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
 
     // 11. success: done state + stage record (PRD §6.6.1). depends_on binds the film to
     //     the exact inputs it consumed: the timeline fingerprint it was built from plus
-    //     the content hashes of the two inputs the fingerprint cannot express.
+    //     the content hashes of the inputs the fingerprint cannot express.
     project.transition(Stage::Done)?;
     let outputs = vec![stage::hash_artifact(dir, OUTPUT_MP4)?];
+    let mut depends_on = BTreeMap::from([
+        ("timeline".to_string(), timeline_fp),
+        ("voice_full".to_string(), voice_full_hash),
+    ]);
+    if let Some(hash) = person_hash {
+        depends_on.insert("person".to_string(), hash);
+    }
     let record = stage::success(
         STAGE_KEY,
         fingerprint.clone(),
         format!("ffmpeg/{version}+cc-core/{}", env!("CARGO_PKG_VERSION")),
         outputs,
-        BTreeMap::from([
-            ("timeline".to_string(), timeline_fp),
-            ("voice_full".to_string(), voice_full_hash),
-            ("person".to_string(), person_hash),
-        ]),
+        depends_on,
     );
     stage::land(project, dir, STAGE_KEY, record)?;
 
@@ -466,7 +487,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
         total_sec,
         turn_points_sec,
         pip_source: pip_source.into(),
-        person_input: person_rel.into(),
+        person_input: person_rel.unwrap_or_default(),
         layout,
         fingerprint,
         skipped: false,
@@ -537,7 +558,8 @@ fn circle_expr() -> String {
 
 /// Build the full ffmpeg argv. Argument array only — never a shell string (spec MCP
 /// 权限边界). Inputs: 0 = concat image track, 1 = voice_full.wav, 2 = person track
-/// (looped). All filter expressions were verified against ffmpeg 8.1.
+/// (looped, only when `person_rel` is present). All filter expressions were verified
+/// against ffmpeg 8.1.
 #[expect(
     clippy::too_many_arguments,
     reason = "ffmpeg argument assembly keeps the positional inputs explicit"
@@ -550,7 +572,7 @@ fn build_args(
     total_sec: f64,
     layout: &Layout,
     pip_source: &str,
-    person_rel: &str,
+    person_rel: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut filter = String::new();
 
@@ -587,87 +609,102 @@ pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1,fps=30"
     filter.push_str("[bg];");
 
     // 2. person track: alpha overlay (with optional shape mask) or card-wrapped original.
+    // `none` (no person input) leaves the slide track untouched: slides + voice only.
+    let person_rel = if pip_source == "none" {
+        None
+    } else {
+        Some(person_rel.ok_or_else(|| Error::PersonMissing {
+            alpha: PERSON_ALPHA.into(),
+            fallback: PERSON_SOURCE.into(),
+        })?)
+    };
     // Free placement additionally caps the width so a tall source cannot overflow the
     // canvas height; legacy presets keep their historical geometry untouched.
     let mut pip_w = pip_width_px(canvas_w, layout.width_pct);
-    if matches!(layout.placement, Placement::Free { .. }) {
-        let info = crate::matte::probe_video(&dir.join(person_rel))?;
-        let aspect = info.width as f64 / info.height.max(1) as f64;
-        let max_content_h = canvas_h
-            - if pip_source == "card" {
-                2 * CARD_MARGIN_PX
-            } else {
-                0
-            };
-        let max_w = (max_content_h as f64 * aspect).floor() as i64;
-        if max_w >= 2 {
-            pip_w = pip_w.min(max_w - max_w % 2).max(2);
-        }
-    }
-    match pip_source {
-        // matte skipped: white rounded card wraps the original (opaque) video
-        "card" => {
-            let m = CARD_MARGIN_PX;
-            filter.push_str(&format!(
-                "[2:v]scale={pip_w}:-2,pad=iw+{m2}:ih+{m2}:{m}:{m}:color=white,\
-format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{expr}'[p];",
-                m2 = 2 * m,
-                expr = rounded_rect_expr(),
-            ));
-        }
-        // matted alpha track; the shape mask must intersect the source alpha (geq
-        // cannot read the alpha plane, so: extract it, build the shape mask, blend
-        // with min, merge back)
-        _ => {
-            // right vertical strip: full canvas height, cropped to the configured
-            // width. Shape masks don't apply to a strip layout.
-            if matches!(&layout.placement, Placement::Preset(position) if position == "right_bar") {
-                filter.push_str(&format!(
-                    "[2:v]scale=-2:{canvas_h},crop=w='min(iw,{pip_w})':h=ih\
-:x='(iw-ow)/2':y=0,format=yuva420p[p];"
-                ));
-            } else {
-                let (scale, expr) = match layout.shape.as_str() {
-                    "circle" => (
-                        format!(
-                            "[2:v]scale={pip_w}:-2,crop=w='min(iw,ih)':h='min(iw,ih)'\
-:x='(iw-ow)/2':y='(ih-oh)/2',format=yuva444p,"
-                        ),
-                        circle_expr(),
-                    ),
-                    _ => (
-                        format!("[2:v]scale={pip_w}:-2,format=yuva444p,"),
-                        rounded_rect_expr(),
-                    ),
+    if let Some(person_rel) = person_rel {
+        if matches!(layout.placement, Placement::Free { .. }) {
+            let info = crate::matte::probe_video(&dir.join(person_rel))?;
+            let aspect = info.width as f64 / info.height.max(1) as f64;
+            let max_content_h = canvas_h
+                - if pip_source == "card" {
+                    2 * CARD_MARGIN_PX
+                } else {
+                    0
                 };
+            let max_w = (max_content_h as f64 * aspect).floor() as i64;
+            if max_w >= 2 {
+                pip_w = pip_w.min(max_w - max_w % 2).max(2);
+            }
+        }
+        match pip_source {
+            // matte skipped: white rounded card wraps the original (opaque) video
+            "card" => {
+                let m = CARD_MARGIN_PX;
                 filter.push_str(&format!(
-                    "{scale}split=3[px][pa][pb];[pa]alphaextract[am];\
+                    "[2:v]scale={pip_w}:-2,pad=iw+{m2}:ih+{m2}:{m}:{m}:color=white,\
+format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{expr}'[p];",
+                    m2 = 2 * m,
+                    expr = rounded_rect_expr(),
+                ));
+            }
+            // matted alpha track; the shape mask must intersect the source alpha (geq
+            // cannot read the alpha plane, so: extract it, build the shape mask, blend
+            // with min, merge back)
+            _ => {
+                // right vertical strip: full canvas height, cropped to the configured
+                // width. Shape masks don't apply to a strip layout.
+                if matches!(&layout.placement, Placement::Preset(position) if position == "right_bar")
+                {
+                    filter.push_str(&format!(
+                        "[2:v]scale=-2:{canvas_h},crop=w='min(iw,{pip_w})':h=ih\
+:x='(iw-ow)/2':y=0,format=yuva420p[p];"
+                    ));
+                } else {
+                    let (scale, expr) = match layout.shape.as_str() {
+                        "circle" => (
+                            format!(
+                                "[2:v]scale={pip_w}:-2,crop=w='min(iw,ih)':h='min(iw,ih)'\
+:x='(iw-ow)/2':y='(ih-oh)/2',format=yuva444p,"
+                            ),
+                            circle_expr(),
+                        ),
+                        _ => (
+                            format!("[2:v]scale={pip_w}:-2,format=yuva444p,"),
+                            rounded_rect_expr(),
+                        ),
+                    };
+                    filter.push_str(&format!(
+                        "{scale}split=3[px][pa][pb];[pa]alphaextract[am];\
 [pb]format=gray,geq=lum='{expr}'[sm];[am][sm]blend=all_expr='min(A,B)'[fm];\
 [px][fm]alphamerge[p];"
-                ));
+                    ));
+                }
             }
         }
+
+        // 3. overlay at the configured position. Free placement uses the remaining canvas
+        // space, so 0/100 means flush left/top and right/bottom for any person aspect.
+        let overlay = match &layout.placement {
+            Placement::Free { x_pct, y_pct } => {
+                format!("overlay=x='(W-w)*{x_pct:.6}/100':y='(H-h)*{y_pct:.6}/100':shortest=0")
+            }
+            Placement::Preset(position) => match position.as_str() {
+                "right_bar" => "overlay=x=W-w:y=0:shortest=0".to_string(),
+                "bottom_left" => {
+                    format!("overlay=x={PIP_MARGIN_RIGHT}:y=H-h-{PIP_MARGIN_BOTTOM}:shortest=0")
+                }
+                _ => {
+                    format!("overlay=x=W-w-{PIP_MARGIN_RIGHT}:y=H-h-{PIP_MARGIN_BOTTOM}:shortest=0")
+                }
+            },
+        };
+        filter.push_str(&format!("[bg][p]{overlay}[v]"));
+    } else {
+        // no person input: slides + voice only
+        filter.push_str("[bg]null[v]");
     }
 
-    // 3. overlay at the configured position. Free placement uses the remaining canvas
-    // space, so 0/100 means flush left/top and right/bottom for any person aspect.
-    let overlay = match &layout.placement {
-        Placement::Free { x_pct, y_pct } => {
-            format!("overlay=x='(W-w)*{x_pct:.6}/100':y='(H-h)*{y_pct:.6}/100':shortest=0")
-        }
-        Placement::Preset(position) => match position.as_str() {
-            "right_bar" => "overlay=x=W-w:y=0:shortest=0".to_string(),
-            "bottom_left" => {
-                format!("overlay=x={PIP_MARGIN_RIGHT}:y=H-h-{PIP_MARGIN_BOTTOM}:shortest=0")
-            }
-            _ => {
-                format!("overlay=x=W-w-{PIP_MARGIN_RIGHT}:y=H-h-{PIP_MARGIN_BOTTOM}:shortest=0")
-            }
-        },
-    };
-    filter.push_str(&format!("[bg][p]{overlay}[v]"));
-
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-y".into(),
         "-v".into(),
         "error".into(),
@@ -682,10 +719,14 @@ format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{expr}'[p];",
         dir.join(crate::timeline::CONCAT_TXT).display().to_string(),
         "-i".into(),
         dir.join(crate::timeline::VOICE_FULL).display().to_string(),
-        "-stream_loop".into(),
-        "-1".into(),
-        "-i".into(),
-        dir.join(person_rel).display().to_string(),
+    ];
+    if let Some(person_rel) = person_rel {
+        args.push("-stream_loop".into());
+        args.push("-1".into());
+        args.push("-i".into());
+        args.push(dir.join(person_rel).display().to_string());
+    }
+    args.extend([
         "-filter_complex".into(),
         filter,
         "-map".into(),
@@ -712,6 +753,6 @@ format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{expr}'[p];",
         "-movflags".into(),
         "+faststart".into(),
         dir.join(OUTPUT_MP4).display().to_string(),
-    ];
+    ]);
     Ok(args)
 }

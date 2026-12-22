@@ -237,9 +237,38 @@ async fn clone_mode_sends_reference_audio_as_base64_embedding() {
     );
 }
 
+/// Distinct tone per chunk index (Hz): the loudness pass keeps frequencies intact, so
+/// the concatenation order stays observable in the final page wav.
+const CHUNK_TONES: [f64; 3] = [300.0, 600.0, 900.0];
+
+fn sine_44k(freq: f64, seconds: f64, amplitude: f32) -> Vec<i16> {
+    let n = (44_100.0 * seconds) as usize;
+    (0..n)
+        .map(|i| {
+            ((i as f32 / 44_100.0 * freq as f32 * std::f32::consts::TAU).sin() * amplitude) as i16
+        })
+        .collect()
+}
+
+/// Goertzel power of `freq` in `samples` (24 kHz mono).
+fn tone_power(samples: &[i16], freq: f64) -> f64 {
+    let sr = 24_000.0;
+    let k = (freq * samples.len() as f64 / sr).round();
+    let w = 2.0 * std::f64::consts::PI * k / samples.len() as f64;
+    let coeff = 2.0 * w.cos();
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    for &x in samples {
+        let s0 = x as f64 + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    s1 * s1 + s2 * s2 - coeff * s1 * s2
+}
+
 /// Long-page chunked synthesis through the real engine + ffmpeg normalization against
 /// the mock server: returns captured request bodies and the landed wav bytes. Every
-/// chunk response carries a distinct DC level so the concatenation order is observable.
+/// chunk response carries a distinct tone so the concatenation order is observable.
 async fn run_chunked_page_case(config: ZonosConfig, text: &str) -> (Vec<Value>, Vec<u8>) {
     let server = MockServer::start().await;
     let capture: Capture = Arc::new(Mutex::new(Vec::new()));
@@ -251,12 +280,8 @@ async fn run_chunked_page_case(config: ZonosConfig, text: &str) -> (Vec<Value>, 
             .unwrap()
             .push(req.body_json::<Value>().unwrap_or(Value::Null));
         let n = counter.fetch_add(1, Ordering::SeqCst);
-        let dc: i16 = match n % 3 {
-            0 => 12_000,
-            1 => -12_000,
-            _ => 6_000,
-        };
-        let bytes = wav::encode_mono_pcm16(44_100, &vec![dc; 11_025]); // 0.25 s at 44.1k
+        let freq = CHUNK_TONES[n % CHUNK_TONES.len()];
+        let bytes = wav::encode_mono_pcm16(44_100, &sine_44k(freq, 0.25, 6_000.0)); // 0.25 s
         ResponseTemplate::new(200).set_body_bytes(bytes)
     };
     server
@@ -288,24 +313,30 @@ fn assert_chunked_audio_in_order(reqs: &[Value], out: &[u8], expected_chunks: &[
     );
     let expected_sec = expected_chunks.len() as f64 * 0.25;
     assert!(
-        (info.duration_sec - expected_sec).abs() < 0.05,
+        (info.duration_sec - expected_sec).abs() < 0.08,
         "concatenated duration {:.3}s vs expected {:.3}s",
         info.duration_sec,
         expected_sec
     );
     let samples = wav::decode_mono_pcm16(out).unwrap();
     let seg = samples.len() / expected_chunks.len();
-    let mean = |slice: &[i16]| slice.iter().map(|&s| s as f64).sum::<f64>() / slice.len() as f64;
     for chunk_idx in 0..expected_chunks.len() {
-        let expected_dc = match chunk_idx % 3 {
-            0 => 12_000.0,
-            1 => -12_000.0,
-            _ => 6_000.0,
-        };
-        let actual = mean(&samples[chunk_idx * seg..(chunk_idx + 1) * seg]);
+        let slice = &samples[chunk_idx * seg..(chunk_idx + 1) * seg];
+        let expected_freq = CHUNK_TONES[chunk_idx % CHUNK_TONES.len()];
+        let power = |freq: f64| tone_power(slice, freq);
+        let loudest = CHUNK_TONES
+            .iter()
+            .copied()
+            .max_by(|a, b| power(*a).partial_cmp(&power(*b)).unwrap())
+            .unwrap();
+        assert_eq!(
+            loudest, expected_freq,
+            "chunk {chunk_idx} audio must appear in request order (loudest tone {loudest} Hz vs {expected_freq} Hz)"
+        );
         assert!(
-            (actual - expected_dc).abs() < 500.0,
-            "chunk {chunk_idx} audio must appear in request order: mean {actual} vs {expected_dc}"
+            power(expected_freq) > 1e6,
+            "chunk {chunk_idx} must still be audible after the loudness pass: {}",
+            power(expected_freq)
         );
     }
 }
@@ -930,4 +961,190 @@ fn catalog_contains_exactly_the_twelve_zh_en_voices() {
     assert_eq!(ZonosLanguage::En.server_code(), "en_us");
     assert_eq!(ZonosLanguage::Zh.default_voice(), ZonosVoice::Meilin);
     assert_eq!(ZonosLanguage::En.default_voice(), ZonosVoice::Imogen);
+}
+
+#[tokio::test]
+async fn clone_mode_caches_the_speaker_embedding_and_reuses_it_across_chunks() {
+    use wiremock::matchers::path;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ref_path = tmp.path().join("voice_ref.wav");
+    let reference = wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &[321i16; 900]);
+    std::fs::write(&ref_path, &reference).unwrap();
+
+    let server = MockServer::start().await;
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let generates: Capture = Arc::new(Mutex::new(Vec::new()));
+    let embedding: Vec<f64> = (0..192).map(|i| (i as f64 + 1.0) / 1000.0).collect();
+    let embedding_json = json!({ "id": "spk_test", "embedding": embedding });
+
+    {
+        let calls = Arc::clone(&calls);
+        server
+            .register(
+                Mock::given(method("GET"))
+                    .and(path("/v2/capabilities"))
+                    .respond_with(move |_req: &wiremock::Request| {
+                        calls.lock().unwrap().push("capabilities".into());
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({ "speaker_audio_upload": true }))
+                    }),
+            )
+            .await;
+    }
+    {
+        let calls = Arc::clone(&calls);
+        server
+            .register(
+                Mock::given(method("POST"))
+                    .and(path("/v2/speakers"))
+                    .respond_with(move |req: &wiremock::Request| {
+                        assert!(
+                            req.headers.get("x-tts-session-id").is_some(),
+                            "speaker caching needs a session header"
+                        );
+                        let body = req.body_json::<Value>().unwrap();
+                        assert_eq!(body["speaker_audio_base64"], BASE64.encode(&reference));
+                        calls.lock().unwrap().push("create_speaker".into());
+                        ResponseTemplate::new(200).set_body_json(json!({ "id": "spk_test" }))
+                    }),
+            )
+            .await;
+    }
+    {
+        let calls = Arc::clone(&calls);
+        let embedding_json = embedding_json.clone();
+        server
+            .register(
+                Mock::given(method("GET"))
+                    .and(path("/v2/speakers/spk_test/embedding"))
+                    .respond_with(move |req: &wiremock::Request| {
+                        assert!(
+                            req.headers.get("x-tts-session-id").is_some(),
+                            "embedding fetch needs the same session"
+                        );
+                        calls.lock().unwrap().push("get_embedding".into());
+                        ResponseTemplate::new(200).set_body_json(embedding_json.clone())
+                    }),
+            )
+            .await;
+    }
+    {
+        let generates = Arc::clone(&generates);
+        let wav_bytes = server_wav_44k();
+        server
+            .register(
+                Mock::given(method("POST"))
+                    .and(path("/v2/generate"))
+                    .respond_with(move |req: &wiremock::Request| {
+                        generates
+                            .lock()
+                            .unwrap()
+                            .push(req.body_json::<Value>().unwrap_or(Value::Null));
+                        ResponseTemplate::new(200).set_body_bytes(wav_bytes.clone())
+                    }),
+            )
+            .await;
+    }
+
+    let engine = Arc::new(ZonosEngine::new(
+        server.uri(),
+        ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::Zh, ZonosVoice::Meilin),
+    ));
+    let text: String = (0..22)
+        .map(|i| format!("这是第{i}句测试文本，用于验证长页按句子边界切段。"))
+        .collect();
+    let chunks = cc_core::zonos::split_text_chunks(&text);
+    assert!(chunks.len() >= 2, "{chunks:?}");
+    let mut req = request(&text);
+    req.reference_audio = Some(ref_path);
+    synthesize(&engine, &req).unwrap();
+    synthesize(&engine, &req).unwrap();
+
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "create_speaker").count(),
+        1,
+        "the reference clip is cached once per engine instance: {calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| *c == "get_embedding").count(),
+        1,
+        "the embedding is fetched once: {calls:?}"
+    );
+    let bodies = generates.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        chunks.len() * 2,
+        "two syntheses, one request per chunk each"
+    );
+    for body in bodies.iter() {
+        assert!(
+            body.get("speaker_audio_base64").is_none(),
+            "cached path must not resend the reference clip: {body}"
+        );
+        assert_eq!(body["speaker_mode"], "embedding");
+        let npy = BASE64
+            .decode(
+                body["speaker_embedding_base64"]
+                    .as_str()
+                    .expect("embedding payload"),
+            )
+            .unwrap();
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let dict_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let header = std::str::from_utf8(&npy[10..10 + dict_len]).unwrap();
+        assert!(
+            header.contains("'descr': '<f4'") && header.contains("(192,)"),
+            "{header}"
+        );
+        let data = &npy[10 + dict_len..];
+        assert_eq!(data.len(), 192 * 4);
+        for (i, chunk) in data.chunks_exact(4).enumerate() {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let expected = ((i + 1) as f64 / 1000.0) as f32;
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "embedding[{i}] {value} vs {expected}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn quiet_pages_are_loudness_normalized_before_landing() {
+    let server = MockServer::start().await;
+    // ~-39 dBFS RMS: far quieter than any speech page should be
+    let quiet = wav::encode_mono_pcm16(44_100, &sine_44k(440.0, 2.0, 500.0));
+    let quiet_in = Arc::new(quiet);
+    let responder = move |_req: &wiremock::Request| {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "audio/wav")
+            .set_body_bytes(quiet_in.as_ref().clone())
+    };
+    server
+        .register(Mock::given(method("POST")).respond_with(responder))
+        .await;
+    let engine = Arc::new(ZonosEngine::new(
+        server.uri(),
+        ZonosConfig::new(ZonosMode::Preset, ZonosLanguage::Zh, ZonosVoice::Meilin),
+    ));
+    let out = synthesize(&engine, &request("响度测试。")).unwrap();
+    let info = wav::parse_wav(&out).unwrap();
+    assert_eq!(
+        (info.sample_rate, info.channels, info.bits_per_sample),
+        (24_000, 1, 16)
+    );
+    let samples = wav::decode_mono_pcm16(&out).unwrap();
+    let rms =
+        (samples.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / samples.len() as f64).sqrt();
+    let peak = samples.iter().map(|s| (*s as i32).abs()).max().unwrap();
+    assert!(
+        rms > 1_500.0,
+        "quiet page must be lifted by the loudness pass: rms {rms} (raw ~354)"
+    );
+    assert!(
+        peak <= (0.84 * 32767.0) as i32 + 16,
+        "true-peak ceiling must hold: peak {peak}"
+    );
 }

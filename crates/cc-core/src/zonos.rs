@@ -5,16 +5,22 @@
 //!
 //! Wire contract (ZONOS3 servers/api/openapi.yaml):
 //! - preset voices use `speaker_embedding_id` with one of the 12 zh/en default voice
-//!   ids; clone mode sends the project reference audio as `speaker_audio_base64` with
-//!   `speaker_mode: "embedding"`; `language` is mapped from the project language
-//!   (`zh → cmn`, `en → en_us`);
+//!   ids; clone mode caches the project reference audio once through `POST /v2/speakers`
+//!   and `GET /v2/speakers/<id>/embedding`, then sends the 192-d vector as
+//!   `speaker_embedding_base64` (`.npy`) with `speaker_mode: "embedding"` — servers
+//!   without voice uploads fall back to inline `speaker_audio_base64`; `language` is
+//!   mapped from the project language (`zh → cmn`, `en → en_us`);
 //! - requests are non-streaming WAV (`stream: false`, `format: "wav"`) with a fixed
 //!   seed so repeated pages are deterministic;
 //! - long page text is split on sentence boundaries into ~250-character chunks, each
 //!   requested with the same voice/seed in order and concatenated into one page wav;
 //! - the server returns 44.1 kHz mono 16-bit WAV and the engine normalizes each chunk
 //!   through the shared ffmpeg ingest path into the 24 kHz mono pcm_s16le pipeline
-//!   format before concatenating.
+//!   format before concatenating;
+//! - every page then goes through EBU R128 loudness normalization (`ffmpeg::loudnorm`
+//!   dynamic pass + measured linear trim): ZONOS3-Mini output level drifts both within
+//!   a page (long sentences fade) and across pages (up to ~25 LU), so without it the
+//!   film sounds loud/quiet at random.
 //!
 //! Like MiMo/Edge, the engine is driven on plain threads (`tts::call_with_timeout`):
 //! each synthesize call lazily builds the blocking HTTP client.
@@ -26,7 +32,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::OnceLock;
+use sha2::{Digest, Sha256};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Model version token included in the dynamic model identity (fingerprints and
@@ -36,6 +43,9 @@ pub const ZONOS_MODEL_VERSION: &str = "zonos3-mini";
 /// (ticket 02). The token stays in the model identity so changing the splitter
 /// invalidates earlier pages.
 pub const ZONOS_CHUNK_STRATEGY: &str = "sentence-250-v1";
+/// Page loudness normalization version; part of the model identity so pages rendered
+/// before the EBU R128 pass are invalidated and re-synthesized.
+pub const ZONOS_LOUDNESS_TAG: &str = "ebur128-16-v1";
 /// Target character count of one `/v2/generate` chunk. Longer pages are split on
 /// sentence boundaries; a single sentence longer than this is hard-split.
 pub const ZONOS_CHUNK_TARGET_CHARS: usize = 250;
@@ -449,16 +459,24 @@ impl ZonosConfig {
         }
     }
 
-    /// Dynamic model identity: model version, mode, voice, language and chunking
-    /// strategy all feed fingerprints and `tool_version`.
+    /// Dynamic model identity: model version, mode, voice, language, chunking
+    /// strategy and loudness normalization all feed fingerprints and `tool_version`.
     pub fn model_id(&self) -> String {
         format!(
-            "{ZONOS_MODEL_VERSION}:mode={}:voice={}:language={}:chunk={ZONOS_CHUNK_STRATEGY}",
+            "{ZONOS_MODEL_VERSION}:mode={}:voice={}:language={}:chunk={ZONOS_CHUNK_STRATEGY}:loud={ZONOS_LOUDNESS_TAG}",
             self.mode.as_str(),
             self.voice.as_str(),
             self.language.as_str()
         )
     }
+}
+
+/// Clone speaker cache for one engine instance: the reference audio's content hash
+/// and the server-side embedding payload (`.npy` float32 base64). `None` payload means
+/// the server does not support voice uploads and requests keep inline reference audio.
+struct CloneSpeakerCache {
+    reference_hash: [u8; 32],
+    embedding_b64: Option<String>,
 }
 
 /// ZONOS3-Mini engine backed by an external local `zonos3-server` (ticket 01).
@@ -469,6 +487,8 @@ pub struct ZonosEngine {
     http: OnceLock<reqwest::blocking::Client>,
     /// One-shot model-cache readiness check per engine instance (error message cached).
     model_checked: OnceLock<std::result::Result<(), String>>,
+    /// Resolved clone speaker (per reference audio content), computed once per instance.
+    clone_speaker: Mutex<Option<CloneSpeakerCache>>,
 }
 
 impl std::fmt::Debug for ZonosEngine {
@@ -492,6 +512,7 @@ impl ZonosEngine {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: OnceLock::new(),
             model_checked,
+            clone_speaker: Mutex::new(None),
         }
     }
 
@@ -525,14 +546,18 @@ impl ZonosEngine {
         self.config
     }
 
-    fn post_generate(&self, body: &serde_json::Value) -> Result<Vec<u8>> {
-        let client = self.http.get_or_init(|| {
+    fn client(&self) -> &reqwest::blocking::Client {
+        self.http.get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .expect("building the reqwest client cannot fail")
-        });
-        let response = client
+        })
+    }
+
+    fn post_generate(&self, body: &serde_json::Value) -> Result<Vec<u8>> {
+        let response = self
+            .client()
             .post(format!("{}/v2/generate", self.base_url))
             .json(body)
             .send()
@@ -576,6 +601,139 @@ impl ZonosEngine {
         let _ = std::fs::remove_file(&dest);
         result
     }
+
+    /// Clone speaker as a cached embedding payload, computed once per reference audio:
+    /// `POST /v2/speakers` caches the clip in a fresh session and
+    /// `GET /v2/speakers/<id>/embedding` returns the 192-d vector (the server encodes
+    /// the clip lazily on that first call). Subsequent `/v2/generate` requests carry
+    /// `speaker_embedding_base64` (`.npy` float32) so the server no longer re-runs the
+    /// speaker encoder on every chunk (measured ~8.8 s per request on CPU).
+    ///
+    /// Returns `None` when the server has no voice-upload support or any step fails:
+    /// callers fall back to inline `speaker_audio_base64`, which works on every server.
+    fn clone_speaker_embedding(&self, reference: &[u8]) -> Option<String> {
+        let hash: [u8; 32] = Sha256::digest(reference).into();
+        {
+            let guard = self.clone_speaker.lock().unwrap();
+            if let Some(cache) = guard.as_ref() {
+                if cache.reference_hash == hash {
+                    return cache.embedding_b64.clone();
+                }
+            }
+        }
+        let embedding = self.resolve_clone_speaker(reference);
+        *self.clone_speaker.lock().unwrap() = Some(CloneSpeakerCache {
+            reference_hash: hash,
+            embedding_b64: embedding.clone(),
+        });
+        embedding
+    }
+
+    fn resolve_clone_speaker(&self, reference: &[u8]) -> Option<String> {
+        let client = self.client();
+        // 1. capability gate: servers without voice uploads keep the inline fallback
+        let caps: serde_json::Value = client
+            .get(format!("{}/v2/capabilities", self.base_url))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        if caps.get("speaker_audio_upload").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        // 2. cache the reference clip in a fresh session
+        let created: serde_json::Value = client
+            .post(format!("{}/v2/speakers", self.base_url))
+            .header("X-TTS-Session-ID", &session)
+            .json(&json!({
+                "speaker_audio_base64": BASE64.encode(reference),
+                "speaker_audio_name": "voice_ref.wav",
+            }))
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        let id = created.get("id")?.as_str()?.to_string();
+        // 3. fetch the embedding (first call runs the speaker encoder once, then cached)
+        let body: serde_json::Value = client
+            .get(format!("{}/v2/speakers/{id}/embedding", self.base_url))
+            .header("X-TTS-Session-ID", &session)
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        let values: Vec<f64> = body
+            .get("embedding")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_f64())
+            .collect::<Option<Vec<_>>>()?;
+        if values.is_empty() {
+            return None;
+        }
+        encode_npy_f32_base64(&values)
+    }
+
+    /// Page loudness normalization (EBU R128): dynamic pass evens out the within-page
+    /// fade, measured linear trim lands the page on the target loudness. Private temp
+    /// files only, removed on every path.
+    fn normalize_page_loudness(&self, page: &[u8]) -> Result<Vec<u8>> {
+        let id = uuid::Uuid::new_v4().simple();
+        let src = std::env::temp_dir().join(format!("cc-zonos-{id}-page.wav"));
+        let dest = std::env::temp_dir().join(format!("cc-zonos-{id}-loud.wav"));
+        let result = (|| {
+            std::fs::write(&src, page)
+                .map_err(|e| failure(format!("cannot write temp wav: {e}")))?;
+            ffmpeg::normalize_loudness_tts_wav(&src, &dest)?;
+            let bytes = std::fs::read(&dest)
+                .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
+            let info = wav::parse_wav(&bytes)?;
+            if (info.sample_rate, info.channels, info.bits_per_sample)
+                != (wav::TTS_SAMPLE_RATE, 1, 16)
+            {
+                return Err(failure(format!(
+                    "loudness pass produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
+                    info.sample_rate, info.channels, info.bits_per_sample
+                )));
+            }
+            Ok(bytes)
+        })();
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
+        result
+    }
+}
+
+/// Encode a 1-D float vector as a numpy v1.0 `.npy` file (little-endian float32) and
+/// base64 it — the payload format `speaker_embedding_base64` expects.
+fn encode_npy_f32_base64(values: &[f64]) -> Option<String> {
+    let mut dict = format!(
+        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+        values.len()
+    );
+    // header padding: magic(6)+version(2)+len(2) + dict + '\n' must be 64-byte aligned
+    let base = 10 + dict.len() + 1;
+    let pad = (64 - (base % 64)) % 64;
+    dict.push_str(&" ".repeat(pad));
+    dict.push('\n');
+    let dict_len = u16::try_from(dict.len()).ok()?;
+    let mut bytes = Vec::with_capacity(10 + dict.len() + values.len() * 4);
+    bytes.extend_from_slice(b"\x93NUMPY");
+    bytes.extend_from_slice(&[1, 0]);
+    bytes.extend_from_slice(&dict_len.to_le_bytes());
+    bytes.extend_from_slice(dict.as_bytes());
+    for value in values {
+        bytes.extend_from_slice(&(*value as f32).to_le_bytes());
+    }
+    Some(BASE64.encode(&bytes))
 }
 
 impl TtsEngine for ZonosEngine {
@@ -598,7 +756,9 @@ impl TtsEngine for ZonosEngine {
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         self.ensure_model_ready()?;
-        let reference_base64 = match self.config.mode {
+        // Clone mode: cached embedding when the server supports it, inline reference
+        // audio otherwise (both send `speaker_mode: "embedding"`).
+        let speaker: Option<CloneSpeaker> = match self.config.mode {
             ZonosMode::Preset => None,
             ZonosMode::Clone => {
                 let path = request.reference_audio.as_ref().ok_or_else(|| {
@@ -613,7 +773,10 @@ impl TtsEngine for ZonosEngine {
                         path.display()
                     ))
                 })?;
-                Some(BASE64.encode(&bytes))
+                Some(match self.clone_speaker_embedding(&bytes) {
+                    Some(embedding) => CloneSpeaker::Embedding(embedding),
+                    None => CloneSpeaker::InlineAudio(BASE64.encode(&bytes)),
+                })
             }
         };
         let chunks = split_text_chunks(&request.text);
@@ -621,8 +784,17 @@ impl TtsEngine for ZonosEngine {
         let mut single_bytes: Option<Vec<u8>> = None;
         let mut samples: Vec<i16> = Vec::new();
         for chunk in &chunks {
-            let body = match &reference_base64 {
-                Some(reference) => json!({
+            let body = match &speaker {
+                Some(CloneSpeaker::Embedding(embedding)) => json!({
+                    "text": chunk,
+                    "language": self.config.language.server_code(),
+                    "stream": false,
+                    "format": "wav",
+                    "seed": ZONOS_SEED,
+                    "speaker_embedding_base64": embedding,
+                    "speaker_mode": "embedding",
+                }),
+                Some(CloneSpeaker::InlineAudio(reference)) => json!({
                     "text": chunk,
                     "language": self.config.language.server_code(),
                     "stream": false,
@@ -648,11 +820,21 @@ impl TtsEngine for ZonosEngine {
                 samples.extend(wav::decode_mono_pcm16(&normalized)?);
             }
         }
-        if let Some(bytes) = single_bytes {
-            return Ok(bytes);
-        }
-        Ok(wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &samples))
+        let page = match single_bytes {
+            Some(bytes) => bytes,
+            None => wav::encode_mono_pcm16(wav::TTS_SAMPLE_RATE, &samples),
+        };
+        // EBU R128 loudness normalization per page (after chunk concatenation).
+        self.normalize_page_loudness(&page)
     }
+}
+
+/// How clone mode conditions the speaker on `/v2/generate`.
+enum CloneSpeaker {
+    /// Cached 192-d vector as `.npy` base64 (fast path; no per-request encoding).
+    Embedding(String),
+    /// Raw reference clip base64 (fallback when the server has no voice uploads).
+    InlineAudio(String),
 }
 
 #[cfg(test)]

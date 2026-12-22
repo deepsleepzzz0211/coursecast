@@ -133,11 +133,11 @@ fn render_fingerprint_binds_timeline_layout_ffmpeg_and_encode() {
     let tl = "sha256:aa";
     let layout = render::default_layout();
 
-    let fp = render::render_fingerprint(tl, &layout, "8.1.1", "1920x1080");
+    let fp = render::render_fingerprint(tl, &layout, "8.1.1", "1920x1080", "alpha");
     // stable + hex sha256
     assert_eq!(
         fp,
-        render::render_fingerprint(tl, &layout, "8.1.1", "1920x1080")
+        render::render_fingerprint(tl, &layout, "8.1.1", "1920x1080", "alpha")
     );
     let hex = fp.strip_prefix("sha256:").unwrap();
     assert_eq!(hex.len(), 64);
@@ -145,38 +145,44 @@ fn render_fingerprint_binds_timeline_layout_ffmpeg_and_encode() {
     // timeline fingerprint changed -> render fingerprint changes (改稿 → 整轨 → 成片)
     assert_ne!(
         fp,
-        render::render_fingerprint("sha256:bb", &layout, "8.1.1", "1920x1080")
+        render::render_fingerprint("sha256:bb", &layout, "8.1.1", "1920x1080", "alpha")
     );
     // layout changed -> render fingerprint changes (改版式 → 只有成片失效)
     let mut wide = layout.clone();
     wide.width_pct = 25.0;
     assert_ne!(
         fp,
-        render::render_fingerprint(tl, &wide, "8.1.1", "1920x1080")
+        render::render_fingerprint(tl, &wide, "8.1.1", "1920x1080", "alpha")
     );
     let mut circle = layout.clone();
     circle.shape = "circle".into();
     assert_ne!(
         fp,
-        render::render_fingerprint(tl, &circle, "8.1.1", "1920x1080")
+        render::render_fingerprint(tl, &circle, "8.1.1", "1920x1080", "alpha")
     );
     let free = render::Layout::free(25.0, 10.0, 20.0, "rounded_rect", "hard");
-    let free_fp = render::render_fingerprint(tl, &free, "8.1.1", "1920x1080");
+    let free_fp = render::render_fingerprint(tl, &free, "8.1.1", "1920x1080", "alpha");
     assert_ne!(fp, free_fp);
     let moved = render::Layout::free(30.0, 10.0, 20.0, "rounded_rect", "hard");
     assert_ne!(
         free_fp,
-        render::render_fingerprint(tl, &moved, "8.1.1", "1920x1080")
+        render::render_fingerprint(tl, &moved, "8.1.1", "1920x1080", "alpha")
     );
     // ffmpeg version changed -> render fingerprint changes
     assert_ne!(
         fp,
-        render::render_fingerprint(tl, &layout, "7.0.0", "1920x1080")
+        render::render_fingerprint(tl, &layout, "7.0.0", "1920x1080", "alpha")
     );
     // resolution changed -> render fingerprint changes
     assert_ne!(
         fp,
-        render::render_fingerprint(tl, &layout, "8.1.1", "1280x720")
+        render::render_fingerprint(tl, &layout, "8.1.1", "1280x720", "alpha")
+    );
+    // person mode changed -> render fingerprint changes (adding/removing the person
+    // track must re-render instead of reusing the old film)
+    assert_ne!(
+        fp,
+        render::render_fingerprint(tl, &layout, "8.1.1", "1920x1080", "none")
     );
 }
 

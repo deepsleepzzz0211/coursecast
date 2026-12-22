@@ -40,6 +40,140 @@ pub fn normalize_to_tts_wav(src: &Path, dest: &Path) -> Result<()> {
     run(&args)
 }
 
+/// Page loudness normalization for synthesized speech: one dynamic EBU R128 pass
+/// (`loudnorm`, I=-16 LUFS, TP=-1.5 dBFS, LRA=3 LU) evens out the long within-page
+/// level drift local models show, then a measured linear trim lands the integrated
+/// loudness on -16 LUFS without letting the true peak cross -1.5 dBFS. Output stays
+/// 24 kHz mono pcm_s16le. Argument array only, never a shell string.
+pub const LOUDNESS_TARGET_LUFS: f64 = -16.0;
+/// True-peak ceiling for the loudness normalization (dBFS).
+pub const LOUDNESS_TRUE_PEAK_DB: f64 = -1.5;
+/// Loudness range target for the dynamic pass (LU): tight enough to flatten the
+/// within-page fade, loose enough to keep normal speech dynamics.
+pub const LOUDNESS_RANGE_LU: f64 = 3.0;
+
+pub fn normalize_loudness_tts_wav(src: &Path, dest: &Path) -> Result<()> {
+    let tmp =
+        std::env::temp_dir().join(format!("cc-loudness-{}.wav", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        // 1. dynamic pass: flattens within-page drift and lifts quiet pages
+        let dynamic_filter = format!(
+            "loudnorm=I={LOUDNESS_TARGET_LUFS}:TP={LOUDNESS_TRUE_PEAK_DB}:LRA={LOUDNESS_RANGE_LU}"
+        );
+        run(&[
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            src.to_str().expect("input paths are valid unicode").into(),
+            "-af".into(),
+            dynamic_filter,
+            "-ar".into(),
+            "24000".into(),
+            "-ac".into(),
+            "1".into(),
+            "-c:a".into(),
+            "pcm_s16le".into(),
+            "-f".into(),
+            "wav".into(),
+            tmp.to_str().expect("temp paths are valid unicode").into(),
+        ])?;
+        // 2. measure the pass output: the dynamic pass alone can land a few LU off
+        let report = run_capture(&[
+            "-hide_banner".into(),
+            "-nostats".into(),
+            "-i".into(),
+            tmp.to_str().expect("temp paths are valid unicode").into(),
+            "-af".into(),
+            "ebur128=peak=true".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ])?;
+        let (integrated, peak) = parse_loudness_report(&report).ok_or_else(|| Error::Ffmpeg {
+            stderr: format!(
+                "cannot parse ebur128 loudness report: {}",
+                report_tail(&report)
+            ),
+        })?;
+        // 3. linear trim to the target, capped so the true peak stays under the ceiling
+        let gain = (LOUDNESS_TARGET_LUFS - integrated).min(LOUDNESS_TRUE_PEAK_DB - peak);
+        let trim_filter = format!(
+            "volume={gain:.2}dB,alimiter=limit={:.2}:level=disabled",
+            10f64.powf(LOUDNESS_TRUE_PEAK_DB / 20.0)
+        );
+        run(&[
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            tmp.to_str().expect("temp paths are valid unicode").into(),
+            "-af".into(),
+            trim_filter,
+            "-ar".into(),
+            "24000".into(),
+            "-ac".into(),
+            "1".into(),
+            "-c:a".into(),
+            "pcm_s16le".into(),
+            "-f".into(),
+            "wav".into(),
+            dest.to_str()
+                .expect("output paths are valid unicode")
+                .into(),
+        ])
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// Parse the summary of `ebur128=peak=true`: `Integrated loudness: I: <x> LUFS` and
+/// `True peak: Peak: <x> dBFS`.
+fn parse_loudness_report(stderr: &str) -> Option<(f64, f64)> {
+    let integrated_part = stderr.split("Integrated loudness:").nth(1)?;
+    let integrated = integrated_part
+        .split("I:")
+        .nth(1)?
+        .split("LUFS")
+        .next()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let peak_part = stderr.split("True peak:").nth(1)?;
+    let peak = peak_part
+        .split("Peak:")
+        .nth(1)?
+        .split("dBFS")
+        .next()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    Some((integrated, peak))
+}
+
+fn report_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().rev().take(6).collect();
+    lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+/// Run `ffmpeg` and return its captured stderr (filters such as `ebur128` report
+/// measurements there). Argument array only, never a shell string.
+pub fn run_capture(args: &[String]) -> Result<String> {
+    let out = Command::new(ffmpeg_exe())
+        .args(args)
+        .output()
+        .map_err(|e| Error::Ffmpeg {
+            stderr: format!("failed to spawn ffmpeg: {e}"),
+        })?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return Err(Error::Ffmpeg {
+            stderr: report_tail(&stderr),
+        });
+    }
+    Ok(stderr)
+}
+
 /// Run `ffmpeg` with the given argument array. On failure the error carries the tail of
 /// stderr; on success stderr is discarded.
 pub fn run(args: &[String]) -> Result<()> {
