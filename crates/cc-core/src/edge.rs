@@ -191,23 +191,15 @@ impl EdgeEngine {
     /// Construction never touches the network, so this level is always available to
     /// the fallback chain.
     pub fn from_env() -> Result<Self> {
-        let voice = match std::env::var("CC_EDGE_VOICE") {
-            Ok(v) => EdgeVoice::parse(&v)?,
-            Err(std::env::VarError::NotPresent) => EdgeVoice::Xiaoxiao,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                return Err(Error::InvalidArgument(format!(
-                    "CC_EDGE_VOICE is not valid unicode: {v:?}"
-                )));
-            }
-        };
-        let engine = match std::env::var("CC_EDGE_ENDPOINT") {
-            Ok(endpoint) => EdgeEngine::with_voice(voice).with_endpoint(endpoint),
-            Err(std::env::VarError::NotPresent) => EdgeEngine::with_voice(voice),
-            Err(std::env::VarError::NotUnicode(v)) => {
-                return Err(Error::InvalidArgument(format!(
-                    "CC_EDGE_ENDPOINT is not valid unicode: {v:?}"
-                )));
-            }
+        Self::from_runtime(&crate::runtime::RuntimeConfig::from_env())
+    }
+
+    /// Registry constructor from an explicit runtime configuration.
+    pub fn from_runtime(runtime: &crate::runtime::RuntimeConfig) -> Result<Self> {
+        let voice = runtime.edge_voice()?;
+        let engine = match runtime.edge_endpoint()? {
+            Some(endpoint) => EdgeEngine::with_voice(voice).with_endpoint(endpoint),
+            None => EdgeEngine::with_voice(voice),
         };
         Ok(engine)
     }

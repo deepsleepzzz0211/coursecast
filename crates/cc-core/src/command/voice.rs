@@ -8,7 +8,7 @@ use crate::consent::{
 use crate::edge::EdgeVoice;
 use crate::error::{Error, Result};
 use crate::project::{save_project, TtsPreference, VoiceEngine};
-use crate::runtime;
+use crate::runtime::{self, RuntimeConfig};
 use crate::stage;
 use crate::tts::{
     synthesize_pages_locked, FallbackChain, SynthesisOptions, SynthesisReport, TtsEngine,
@@ -54,15 +54,35 @@ pub fn synthesize(
     pages: Option<&str>,
     options: &SynthesisOptions,
 ) -> Result<SynthesisReport> {
+    synthesize_with_config(
+        data_dir,
+        project_id,
+        preference,
+        pages,
+        options,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`synthesize`], with an explicit runtime configuration.
+pub fn synthesize_with_config(
+    data_dir: &std::path::Path,
+    project_id: &str,
+    preference: TtsEngineKind,
+    pages: Option<&str>,
+    options: &SynthesisOptions,
+    runtime: &RuntimeConfig,
+) -> Result<SynthesisReport> {
     let chain = if preference == TtsEngineKind::Zonos {
         let (project, _) = load_project(data_dir, project_id)?;
-        runtime::tts_chain_with_zonos(
+        runtime::tts_chain_with_zonos_config(
             preference,
             Some(project.tts.edge_voice),
             project.tts.zonos_config(),
+            runtime,
         )?
     } else {
-        runtime::tts_chain(preference)?
+        runtime::tts_chain_with_config(preference, runtime)?
     };
     synthesize_with_chain(data_dir, project_id, &chain, pages, options)
 }
@@ -191,16 +211,26 @@ pub(crate) fn chain_requires_clone_consent(
 /// MiMo clone or Edge preset). App generate/preview use this; CLI/MCP explicit
 /// `engine` overrides still go through `runtime::tts_chain`.
 pub fn chain_for_project(data_dir: &Path, project_id: &str) -> Result<FallbackChain> {
+    chain_for_project_with(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Like [`chain_for_project`], with an explicit runtime configuration.
+pub fn chain_for_project_with(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<FallbackChain> {
     let (project, _) = load_project(data_dir, project_id)?;
     let kind = match project.tts.engine {
         VoiceEngine::Zonos => TtsEngineKind::Zonos,
         VoiceEngine::Mimo => TtsEngineKind::Mimo,
         VoiceEngine::Edge => TtsEngineKind::Edge,
     };
-    runtime::tts_chain_with_zonos(
+    runtime::tts_chain_with_zonos_config(
         kind,
         Some(project.tts.edge_voice),
         project.tts.zonos_config(),
+        runtime,
     )
 }
 
@@ -214,6 +244,27 @@ pub fn configure(
     audio_path: Option<&str>,
     consent: Option<ConsentDecision>,
     preference: PreferencePatch,
+) -> Result<Value> {
+    configure_with_config(
+        data_dir,
+        project_id,
+        api_key,
+        audio_path,
+        consent,
+        preference,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`configure`], with an explicit runtime configuration.
+pub fn configure_with_config(
+    data_dir: &Path,
+    project_id: &str,
+    api_key: Option<&str>,
+    audio_path: Option<&str>,
+    consent: Option<ConsentDecision>,
+    preference: PreferencePatch,
+    runtime: &RuntimeConfig,
 ) -> Result<Value> {
     let engine = match preference.engine {
         Some(TtsEngineKind::Zonos) => Some(VoiceEngine::Zonos),
@@ -247,7 +298,7 @@ pub fn configure(
     }
     let mut api_key_stored = false;
     if let Some(k) = api_key {
-        crate::credentials::store_api_key(k)?;
+        crate::credentials::store_api_key_in(runtime.credentials_file.as_deref(), k)?;
         api_key_stored = true;
     }
     if consent.is_some() || preference.any() {
@@ -304,6 +355,15 @@ pub fn configure(
 /// Voice status for the restore path. `has_key` is presence only — the key never
 /// crosses this boundary.
 pub fn status(data_dir: &Path, project_id: &str) -> Result<Value> {
+    status_with_config(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Like [`status`], with an explicit runtime configuration.
+pub fn status_with_config(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire_shared(&dir)?;
     let ref_path = dir.join("source").join("voice_ref.wav");
@@ -322,7 +382,7 @@ pub fn status(data_dir: &Path, project_id: &str) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "project_id": project_id,
-        "has_key": crate::credentials::read_api_key()?.is_some(),
+        "has_key": crate::credentials::read_api_key_in(runtime.credentials_file.as_deref())?.is_some(),
         "ref_audio": ref_audio,
         "consent": voice_consent_granted(&dir),
         "tts": tts_json(&project.tts),
@@ -334,7 +394,12 @@ pub fn status(data_dir: &Path, project_id: &str) -> Result<Value> {
 /// synthesis. Returns the clip as a data URL so the app player needs no asset scope
 /// for the user cache.
 pub fn reference_sample(voice: ZonosVoice) -> Result<Value> {
-    let model_dir = crate::zonos_model::model_dir();
+    reference_sample_with_config(voice, &RuntimeConfig::from_env())
+}
+
+/// Like [`reference_sample`], with an explicit runtime configuration.
+pub fn reference_sample_with_config(voice: ZonosVoice, runtime: &RuntimeConfig) -> Result<Value> {
+    let model_dir = runtime.zonos_model_dir.clone();
     let relative = voice.sample_file();
     let path = model_dir.join(relative);
     if !path.is_file() {

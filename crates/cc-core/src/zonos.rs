@@ -521,8 +521,17 @@ impl ZonosEngine {
     /// local model cache is verified first: not-ready returns `model_not_ready` without
     /// downloading, spawning a server, or degrading to another engine.
     pub fn from_env(config: ZonosConfig) -> Result<Self> {
-        crate::zonos_model::ensure_ready()?;
-        let base_url = crate::zonos_server::resolve_base_url()?;
+        Self::from_runtime(config, &crate::runtime::RuntimeConfig::from_env())
+    }
+
+    /// Build from an explicit runtime configuration: verify the model cache first,
+    /// then resolve the service (explicit URL / healthy loopback / managed child).
+    pub fn from_runtime(
+        config: ZonosConfig,
+        runtime: &crate::runtime::RuntimeConfig,
+    ) -> Result<Self> {
+        crate::zonos_model::ensure_ready_in(runtime)?;
+        let base_url = crate::zonos_server::resolve_base_url_with(runtime)?;
         Ok(Self::new(base_url, config))
     }
 

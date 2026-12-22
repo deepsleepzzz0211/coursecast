@@ -12,7 +12,7 @@
 //! terminated here.
 
 use crate::error::{Error, Result};
-use crate::zonos_model;
+use crate::runtime::RuntimeConfig;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -94,7 +94,12 @@ fn lock_manager() -> MutexGuard<'static, ServerManager> {
 
 /// Resolve the ZONOS service endpoint, starting a managed server when needed.
 pub fn resolve() -> Result<ResolvedServer> {
-    if let Some(base_url) = explicit_base_url()? {
+    resolve_with(&RuntimeConfig::from_env())
+}
+
+/// Resolve the ZONOS service endpoint from an explicit runtime configuration.
+pub fn resolve_with(runtime: &RuntimeConfig) -> Result<ResolvedServer> {
+    if let Some(base_url) = explicit_base_url(runtime)? {
         return Ok(ResolvedServer {
             base_url,
             source: ServerSource::Explicit,
@@ -107,14 +112,14 @@ pub fn resolve() -> Result<ResolvedServer> {
             source: ServerSource::Managed,
         });
     }
-    let port = external_port();
+    let port = runtime.zonos_external_port;
     if probe_health(port) {
         return Ok(ResolvedServer {
             base_url: format!("http://127.0.0.1:{port}"),
             source: ServerSource::ReusedExternal,
         });
     }
-    let base_url = manager.start_managed()?;
+    let base_url = manager.start_managed(runtime)?;
     Ok(ResolvedServer {
         base_url,
         source: ServerSource::Managed,
@@ -123,7 +128,12 @@ pub fn resolve() -> Result<ResolvedServer> {
 
 /// Convenience wrapper for the engine: the resolved base URL only.
 pub fn resolve_base_url() -> Result<String> {
-    Ok(resolve()?.base_url)
+    resolve_base_url_with(&RuntimeConfig::from_env())
+}
+
+/// Convenience wrapper with an explicit runtime configuration.
+pub fn resolve_base_url_with(runtime: &RuntimeConfig) -> Result<String> {
+    Ok(resolve_with(runtime)?.base_url)
 }
 
 /// Terminate this process's managed child, if any. External services are untouched.
@@ -150,44 +160,33 @@ impl Drop for ShutdownGuard {
     }
 }
 
-fn explicit_base_url() -> Result<Option<String>> {
-    let Some(raw) = std::env::var_os(BASE_URL_ENV).filter(|v| !v.is_empty()) else {
-        return Ok(None);
-    };
-    let url = raw
-        .into_string()
-        .map_err(|_| Error::InvalidArgument(format!("{BASE_URL_ENV} is not valid unicode")))?;
-    let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return Ok(None);
+fn explicit_base_url(runtime: &RuntimeConfig) -> Result<Option<String>> {
+    if let Some(url) = runtime
+        .zonos_base_url
+        .clone()
+        .map_err(Error::InvalidArgument)?
+    {
+        return Ok((!url.is_empty()).then_some(url));
     }
-    Ok(Some(url.to_string()))
+    Ok(None)
 }
 
-fn external_port() -> u16 {
-    std::env::var(EXTERNAL_PORT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-        .unwrap_or(DEFAULT_PORT)
-}
-
-fn server_executable() -> Result<PathBuf> {
-    if let Some(raw) = std::env::var_os(SERVER_ENV).filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(raw);
+fn server_executable(runtime: &RuntimeConfig) -> Result<PathBuf> {
+    if let Some(path) = &runtime.zonos_server_override {
         if path.is_file() {
-            return Ok(path);
+            return Ok(path.clone());
         }
         return Err(server_error(format!(
             "{SERVER_ENV} 指向的 zonos3-server 不存在：{}",
             path.display()
         )));
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| server_error(format!("无法定位当前程序路径以查找随包 zonos3-server：{e}")))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| server_error("无法定位当前程序目录以查找随包 zonos3-server"))?;
+    let dir = runtime.zonos_server_dir.as_ref().ok_or_else(|| {
+        server_error(format!(
+            "找不到随包 zonos3-server：{}（可设置 {SERVER_ENV} 指向 zonos3-server 可执行文件）",
+            SERVER_FILE_NAME
+        ))
+    })?;
     let path = dir.join(SERVER_FILE_NAME);
     if path.is_file() {
         return Ok(path);
@@ -198,17 +197,8 @@ fn server_executable() -> Result<PathBuf> {
     )))
 }
 
-fn start_timeout() -> Duration {
-    std::env::var(START_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_START_TIMEOUT)
-}
-
-fn server_args(port: u16) -> Vec<OsString> {
-    let model_dir = zonos_model::model_dir();
+fn server_args(runtime: &RuntimeConfig, port: u16) -> Vec<OsString> {
+    let model_dir = &runtime.zonos_model_dir;
     let gguf = model_dir.join("gguf");
     let mut args: Vec<OsString> = vec![gguf.join("backbone-ptq.gguf").into_os_string()];
     for (flag, path) in [
@@ -263,12 +253,12 @@ impl ServerManager {
         Ok(None)
     }
 
-    fn start_managed(&mut self) -> Result<String> {
-        let exe = server_executable()?;
+    fn start_managed(&mut self, runtime: &RuntimeConfig) -> Result<String> {
+        let exe = server_executable(runtime)?;
         let port = pick_free_port()?;
         let mut command = Command::new(&exe);
         command
-            .args(server_args(port))
+            .args(server_args(runtime, port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -284,7 +274,7 @@ impl ServerManager {
             ))
         })?;
         let mut guard = ChildGuard::new(child);
-        wait_for_healthy(&mut guard, port, start_timeout())?;
+        wait_for_healthy(&mut guard, port, runtime.zonos_start_timeout)?;
         let child = guard.disarm();
         let base_url = format!("http://127.0.0.1:{port}");
         self.managed = Some(ManagedServer {
@@ -420,6 +410,7 @@ fn probe_health(port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeConfig;
 
     #[test]
     fn default_external_service_is_loopback_1919() {
@@ -429,18 +420,15 @@ mod tests {
 
     #[test]
     fn server_args_include_model_voices_and_loopback_flags() {
-        let _guard = crate::test_env_lock();
-        let original = std::env::var_os(zonos_model::ZONOS_MODEL_DIR_ENV);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var(zonos_model::ZONOS_MODEL_DIR_ENV, tmp.path());
-        let args: Vec<String> = server_args(41234)
+        let runtime = RuntimeConfig {
+            zonos_model_dir: tmp.path().to_path_buf(),
+            ..RuntimeConfig::default()
+        };
+        let args: Vec<String> = server_args(&runtime, 41234)
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        match original {
-            Some(value) => std::env::set_var(zonos_model::ZONOS_MODEL_DIR_ENV, value),
-            None => std::env::remove_var(zonos_model::ZONOS_MODEL_DIR_ENV),
-        }
         let gguf = tmp.path().join("gguf");
         assert_eq!(
             args[0],
@@ -463,21 +451,12 @@ mod tests {
 
     #[test]
     fn explicit_base_url_wins_and_is_not_managed() {
-        let _guard = crate::test_env_lock();
-        let original_url = std::env::var_os(BASE_URL_ENV);
-        let original_server = std::env::var_os(SERVER_ENV);
-        std::env::set_var(BASE_URL_ENV, "http://127.0.0.1:59999/");
-        std::env::set_var(SERVER_ENV, "Z:/definitely/not/zonos3-server.exe");
-        let resolved = resolve().unwrap();
-        std::env::remove_var(BASE_URL_ENV);
-        match original_url {
-            Some(value) => std::env::set_var(BASE_URL_ENV, value),
-            None => std::env::remove_var(BASE_URL_ENV),
-        }
-        match original_server {
-            Some(value) => std::env::set_var(SERVER_ENV, value),
-            None => std::env::remove_var(SERVER_ENV),
-        }
+        let runtime = RuntimeConfig {
+            zonos_base_url: Ok(Some("http://127.0.0.1:59999".to_string())),
+            zonos_server_override: Some(PathBuf::from("Z:/definitely/not/zonos3-server.exe")),
+            ..RuntimeConfig::default()
+        };
+        let resolved = resolve_with(&runtime).unwrap();
         assert_eq!(resolved.source, ServerSource::Explicit);
         assert_eq!(resolved.base_url, "http://127.0.0.1:59999");
         assert!(

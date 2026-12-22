@@ -82,10 +82,14 @@ impl MimoEngine {
     /// Test/override seam: `CC_MIMO_BASE_URL` replaces the endpoint (the mock-HTTP tests
     /// point it at a local server; production never sets it).
     pub fn from_credential_store() -> Result<Self> {
-        let key = crate::credentials::read_api_key()?.ok_or(Error::ApiKeyMissing)?;
-        let base_url =
-            std::env::var("CC_MIMO_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        Ok(Self::with_base_url(key, &base_url))
+        Self::from_runtime(&crate::runtime::RuntimeConfig::from_env())
+    }
+
+    /// Build from an explicit runtime configuration (credential-file seam + base URL).
+    pub fn from_runtime(runtime: &crate::runtime::RuntimeConfig) -> Result<Self> {
+        let key = crate::credentials::read_api_key_in(runtime.credentials_file.as_deref())?
+            .ok_or(Error::ApiKeyMissing)?;
+        Ok(Self::with_base_url(key, &runtime.mimo_base_url))
     }
 
     /// Encoded reference-audio URI, read + encoded once per file.

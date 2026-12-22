@@ -383,19 +383,12 @@ pub fn default_model_dir() -> PathBuf {
 
 /// Effective model cache directory for this process.
 pub fn model_dir() -> PathBuf {
-    std::env::var_os(ZONOS_MODEL_DIR_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_model_dir)
+    crate::runtime::RuntimeConfig::from_env().zonos_model_dir
 }
 
 /// Effective mirror base URL: the fixed hf-mirror URL, or the test seam override.
 pub fn mirror_base() -> String {
-    std::env::var(ZONOS_MIRROR_BASE_ENV)
-        .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| ZONOS_MIRROR_BASE_URL.to_string())
+    crate::runtime::RuntimeConfig::from_env().zonos_mirror_base
 }
 
 /// Read-only status of the fixed manifest in `model_dir`.
@@ -407,12 +400,15 @@ pub fn inspect(model_dir: &Path) -> ModelStatus {
 /// synthesis/preview. Never downloads; returns `model_not_ready` with prepare guidance
 /// when any file is missing or corrupt.
 pub fn ensure_ready() -> Result<()> {
-    if cfg!(debug_assertions)
-        && std::env::var_os(TEST_MODEL_READY_ENV).is_some_and(|value| value == "1")
-    {
+    ensure_ready_in(&crate::runtime::RuntimeConfig::from_env())
+}
+
+/// Verify the model cache using an explicit runtime configuration.
+pub fn ensure_ready_in(runtime: &crate::runtime::RuntimeConfig) -> Result<()> {
+    if cfg!(debug_assertions) && runtime.zonos_test_model_ready {
         return Ok(());
     }
-    let status = inspect(&model_dir());
+    let status = inspect(&runtime.zonos_model_dir);
     if status.ready {
         Ok(())
     } else {
@@ -424,8 +420,16 @@ pub fn ensure_ready() -> Result<()> {
 
 /// Explicitly download/verify all missing or corrupt manifest files into `model_dir`.
 pub fn prepare(model_dir: &Path, progress: Option<&ModelProgressSink>) -> Result<PrepareReport> {
-    let base_url = mirror_base();
-    prepare_files(model_dir, MODEL_FILES, &base_url, progress)
+    prepare_in(&crate::runtime::RuntimeConfig::from_env(), model_dir, progress)
+}
+
+/// Explicitly prepare the cache with an explicit runtime configuration (mirror URL).
+pub fn prepare_in(
+    runtime: &crate::runtime::RuntimeConfig,
+    model_dir: &Path,
+    progress: Option<&ModelProgressSink>,
+) -> Result<PrepareReport> {
+    prepare_files(model_dir, MODEL_FILES, &runtime.zonos_mirror_base, progress)
 }
 
 fn inspect_files(model_dir: &Path, files: &[ModelFile]) -> ModelStatus {

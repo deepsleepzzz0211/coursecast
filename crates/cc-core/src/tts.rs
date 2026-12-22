@@ -12,6 +12,7 @@ use self::page::{PageOutcome, PageSynthesis};
 use crate::edge::EdgeVoice;
 use crate::error::{Error, Result};
 use crate::project::FallbackEvent;
+use crate::runtime::RuntimeConfig;
 use crate::stage;
 use crate::state::Stage;
 use crate::wav;
@@ -374,13 +375,14 @@ fn build_engine(
     kind: TtsEngineKind,
     edge_voice: Option<EdgeVoice>,
     zonos: crate::zonos::ZonosConfig,
+    runtime: &RuntimeConfig,
 ) -> Result<Arc<dyn TtsEngine>> {
     match kind {
-        TtsEngineKind::Zonos => Ok(Arc::new(crate::ZonosEngine::from_env(zonos)?)),
-        TtsEngineKind::Mimo => Ok(Arc::new(crate::MimoEngine::from_credential_store()?)),
+        TtsEngineKind::Zonos => Ok(Arc::new(crate::ZonosEngine::from_runtime(zonos, runtime)?)),
+        TtsEngineKind::Mimo => Ok(Arc::new(crate::MimoEngine::from_runtime(runtime)?)),
         TtsEngineKind::Edge => Ok(Arc::new(match edge_voice {
             Some(voice) => crate::EdgeEngine::with_voice(voice),
-            None => crate::EdgeEngine::from_env()?,
+            None => crate::EdgeEngine::from_runtime(runtime)?,
         })),
         TtsEngineKind::Sapi => Ok(Arc::new(crate::SapiEngine::new())),
         TtsEngineKind::Fake => Ok(Arc::new(FakeTtsEngine::new())),
@@ -390,6 +392,14 @@ fn build_engine(
 /// Build the fallback chain for `preferred` with the default Edge voice.
 pub fn build_fallback_chain(preferred: TtsEngineKind) -> Result<FallbackChain> {
     build_fallback_chain_with_voice(preferred, None)
+}
+
+/// Build the fallback chain for `preferred` with an explicit runtime configuration.
+pub fn build_fallback_chain_with_config(
+    preferred: TtsEngineKind,
+    runtime: &RuntimeConfig,
+) -> Result<FallbackChain> {
+    build_fallback_chain_with_voice_config(preferred, None, runtime)
 }
 
 /// Build the fallback chain for `preferred`: the preferred engine first, then every later
@@ -406,7 +416,25 @@ pub fn build_fallback_chain_with_voice(
     preferred: TtsEngineKind,
     edge_voice: Option<EdgeVoice>,
 ) -> Result<FallbackChain> {
-    build_fallback_chain_with_zonos(preferred, edge_voice, crate::zonos::ZonosConfig::default())
+    build_fallback_chain_with_voice_config(
+        preferred,
+        edge_voice,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like `build_fallback_chain_with_voice`, with an explicit runtime configuration.
+pub fn build_fallback_chain_with_voice_config(
+    preferred: TtsEngineKind,
+    edge_voice: Option<EdgeVoice>,
+    runtime: &RuntimeConfig,
+) -> Result<FallbackChain> {
+    build_fallback_chain_with_zonos_config(
+        preferred,
+        edge_voice,
+        crate::zonos::ZonosConfig::default(),
+        runtime,
+    )
 }
 
 /// Like `build_fallback_chain_with_voice`, with the project's ZONOS preference
@@ -416,13 +444,28 @@ pub fn build_fallback_chain_with_zonos(
     edge_voice: Option<EdgeVoice>,
     zonos: crate::zonos::ZonosConfig,
 ) -> Result<FallbackChain> {
+    build_fallback_chain_with_zonos_config(
+        preferred,
+        edge_voice,
+        zonos,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like `build_fallback_chain_with_zonos`, with an explicit runtime configuration.
+pub fn build_fallback_chain_with_zonos_config(
+    preferred: TtsEngineKind,
+    edge_voice: Option<EdgeVoice>,
+    zonos: crate::zonos::ZonosConfig,
+    runtime: &RuntimeConfig,
+) -> Result<FallbackChain> {
     if preferred == TtsEngineKind::Fake {
         return Ok(FallbackChain::single(Arc::new(FakeTtsEngine::new())));
     }
     if preferred == TtsEngineKind::Zonos {
         let mut engines: Vec<Arc<dyn TtsEngine>> = Vec::new();
         let mut events = Vec::new();
-        match build_engine(TtsEngineKind::Zonos, edge_voice, zonos) {
+        match build_engine(TtsEngineKind::Zonos, edge_voice, zonos, runtime) {
             Ok(engine) => engines.push(engine),
             // A not-ready local model cache is a setup error, not a service failure:
             // surface `model_not_ready` directly with prepare guidance and never fall
@@ -444,7 +487,7 @@ pub fn build_fallback_chain_with_zonos(
     let mut engines = Vec::new();
     let mut events = Vec::new();
     for (i, kind) in REAL_REGISTRY.iter().enumerate().skip(start) {
-        match build_engine(*kind, edge_voice, zonos) {
+        match build_engine(*kind, edge_voice, zonos, runtime) {
             Ok(engine) => engines.push(engine),
             Err(err) => match REAL_REGISTRY.get(i + 1) {
                 Some(next) => events.push(FallbackEvent {
