@@ -495,33 +495,28 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             }))
         }
         Cmd::Timeline { project, json } => {
-            let value = cc_core::command::render::timeline(&data_dir(cli), project)?;
+            let report = cc_core::command::render::timeline(&data_dir(cli), project)?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
                 format!(
                     "timeline: {} pages, total {:.3}s -> {}, {}",
-                    value["pages"]
-                        .as_array()
-                        .map(|a| a.len())
-                        .unwrap_or_default(),
-                    value["total_sec"].as_f64().unwrap_or_default(),
-                    value["artifacts"]["concat_txt"]
-                        .as_str()
-                        .unwrap_or_default(),
-                    value["artifacts"]["voice_full"]
-                        .as_str()
-                        .unwrap_or_default()
+                    report.summary.pages.len(),
+                    report.summary.total_sec,
+                    report.summary.concat_txt,
+                    report.summary.voice_full
                 )
             }))
         }
         Cmd::Render { project, json } => {
-            let value = cc_core::command::render::render(&data_dir(cli), project)?;
+            let report = cc_core::command::render::render(&data_dir(cli), project)?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
                 format!(
                     "render: {:.3}s -> {} (pip={}, fingerprint={})",
-                    value["total_sec"].as_f64().unwrap_or_default(),
-                    value["output_path"].as_str().unwrap_or_default(),
-                    value["pip"]["source"].as_str().unwrap_or_default(),
-                    value["fingerprint"].as_str().unwrap_or_default()
+                    report.summary.total_sec,
+                    report.summary.output_path,
+                    report.summary.pip_source,
+                    report.summary.fingerprint
                 )
             }))
         }

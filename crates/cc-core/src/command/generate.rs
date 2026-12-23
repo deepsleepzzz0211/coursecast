@@ -287,7 +287,7 @@ pub fn generate_with(
     // 2. 拼接音轨
     emit(sink, project_id, "timeline", "start", None, None, None);
     let timeline = match render::timeline_locked_with(data_dir, project_id, runtime) {
-        Ok(value) => value,
+        Ok(report) => report,
         Err(err) => {
             emit(
                 sink,
@@ -308,7 +308,7 @@ pub fn generate_with(
             ));
         }
     };
-    let timeline_state = if timeline["skipped"].as_bool().unwrap_or(false) {
+    let timeline_state = if timeline.summary.skipped {
         "skipped"
     } else {
         "done"
@@ -326,8 +326,8 @@ pub fn generate_with(
         "timeline".into(),
         json!({
             "state": timeline_state,
-            "total_sec": timeline["total_sec"],
-            "turn_points_sec": timeline["turn_points_sec"],
+            "total_sec": timeline.summary.total_sec,
+            "turn_points_sec": timeline.summary.turn_points_sec,
         }),
     );
 
@@ -403,7 +403,7 @@ pub fn generate_with(
     // 4. 渲染成片
     emit(sink, project_id, "render", "start", None, None, None);
     let rendered = match render::render_locked_with(data_dir, project_id, runtime) {
-        Ok(value) => value,
+        Ok(report) => report,
         Err(err) => {
             emit(
                 sink,
@@ -431,18 +431,15 @@ pub fn generate_with(
         "done",
         None,
         None,
-        Some(format!(
-            "{:.1} 秒成片",
-            rendered["total_sec"].as_f64().unwrap_or_default()
-        )),
+        Some(format!("{:.1} 秒成片", rendered.summary.total_sec)),
     );
     segments.insert(
         "render".into(),
         json!({
             "state": "done",
-            "pip": rendered["pip"]["source"],
-            "total_sec": rendered["total_sec"],
-            "skipped": rendered["skipped"],
+            "pip": rendered.summary.pip_source,
+            "total_sec": rendered.summary.total_sec,
+            "skipped": rendered.summary.skipped,
         }),
     );
 
@@ -455,7 +452,7 @@ pub fn generate_with(
         "fallbacks": fallbacks,
         "output_path": OUTPUT_MP4,
         "output_abs": project_dir.join(OUTPUT_MP4).display().to_string(),
-        "total_sec": timeline["total_sec"],
+        "total_sec": timeline.summary.total_sec,
         "next": "成片已生成：预览确认后下载 MP4",
     }))
 }

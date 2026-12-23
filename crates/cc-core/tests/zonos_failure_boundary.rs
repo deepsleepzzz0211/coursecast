@@ -276,8 +276,8 @@ fn zonos_http_failure_falls_back_to_sapi_after_retry_exhaustion() {
     std::fs::create_dir_all(dir.join("work/slides")).unwrap();
     std::fs::write(dir.join("work/slides/slide_001.png"), b"slide").unwrap();
     let timeline = cc_core::command::render::timeline(&data_dir, &id).unwrap();
-    assert_eq!(timeline["ok"], true, "{timeline}");
-    assert_eq!(timeline["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(timeline.summary.pages.len(), 1);
+    assert_eq!(timeline.envelope()["ok"], true);
     assert!(dir.join("work/audio/voice_full.wav").is_file());
     assert!(dir.join("work/concat.txt").is_file());
 }

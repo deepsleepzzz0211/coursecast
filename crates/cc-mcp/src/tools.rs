@@ -458,7 +458,8 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
         }
         "render" => {
             let id = arg_project_id(args)?;
-            cc_core::command::render::render(data_dir, &id)
+            let report = cc_core::command::render::render(data_dir, &id)?;
+            Ok(serde_json::to_value(&report)?)
         }
         "artifact_clean" => {
             let id = arg_project_id(args)?;
