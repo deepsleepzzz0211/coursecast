@@ -159,7 +159,7 @@ pub fn run_locked_with(
     // fingerprints, and the landed artifacts must be intact. On skip nothing re-runs,
     // not even the ffmpeg audio concat (断点续跑: 已完成阶段不重跑).
     let fp = fingerprint(&durations);
-    let tts_keys: Vec<String> = (1..=n as u32).map(|p| format!("tts:{p}")).collect();
+    let tts_keys: Vec<String> = (1..=n as u32).map(crate::tts::page_stage_key).collect();
     let tts_refs: Vec<&str> = tts_keys.iter().map(String::as_str).collect();
     if stage::verify(
         project,
@@ -200,8 +200,9 @@ pub fn run_locked_with(
     //    later mismatches here and invalidates the track (ticket 10 失效传播).
     let mut depends_on = BTreeMap::new();
     for p in 1..=n as u32 {
-        if let Some(record) = project.stages.get(&format!("tts:{p}")) {
-            depends_on.insert(format!("tts:{p}"), record.input_fingerprint.clone());
+        let key = crate::tts::page_stage_key(p);
+        if let Some(record) = project.stages.get(&key) {
+            depends_on.insert(key, record.input_fingerprint.clone());
         }
     }
     let outputs = vec![

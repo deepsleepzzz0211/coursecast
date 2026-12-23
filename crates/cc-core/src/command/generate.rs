@@ -267,7 +267,7 @@ pub fn generate_with(
             .iter()
             .chain(report.generated.iter())
             .next()
-            .and_then(|p| project.stages.get(&format!("tts:{p}")))
+            .and_then(|p| project.stages.get(&crate::tts::page_stage_key(*p)))
             .map(|r| r.tool_version.clone())
             .unwrap_or_default()
     };
@@ -365,29 +365,23 @@ pub fn generate_with(
                 ));
             }
         };
-        let state = if matte["skipped"].as_bool().unwrap_or(false) {
-            "skipped"
-        } else {
-            "done"
-        };
+        let report = matte.report;
+        let state = if report.skipped { "skipped" } else { "done" };
         emit(
             sink,
             project_id,
             "matte",
             state,
-            Some(matte["frames"].as_u64().unwrap_or_default() as u32),
+            Some(report.frames),
             None,
-            Some(format!(
-                "{state}：{} 帧",
-                matte["frames"].as_u64().unwrap_or_default()
-            )),
+            Some(format!("{state}：{} 帧", report.frames)),
         );
         segments.insert(
             "matte".into(),
             json!({
                 "state": state,
-                "frames": matte["frames"],
-                "elapsed_sec": matte["elapsed_sec"],
+                "frames": report.frames,
+                "elapsed_sec": report.elapsed_sec,
             }),
         );
     } else {

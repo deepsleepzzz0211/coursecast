@@ -275,6 +275,13 @@ impl Default for SynthesisOptions {
     }
 }
 
+/// Stage-record key of one synthesized page (`tts:{page}`): the single place that
+/// formats the per-page record key used by the TTS stage, timeline dependencies and
+/// the generate orchestration.
+pub fn page_stage_key(page: u32) -> String {
+    format!("tts:{page}")
+}
+
 /// The TTS engine choices every shell exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TtsEngineKind {
@@ -426,7 +433,7 @@ pub fn synthesize_pages_locked(
     let warnings = page_synthesis.warnings().to_vec();
 
     if entered_running
-        || (resuming && (1..=page_count).all(|p| project.stages.contains_key(&format!("tts:{p}"))))
+        || (resuming && (1..=page_count).all(|p| project.stages.contains_key(&page_stage_key(p))))
     {
         // fresh work, or a kill -9 zombie whose every page is now recorded: the stage
         // completes. A partially-resumed scope stays at tts_running for the next entry.

@@ -656,28 +656,30 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
         Cmd::PersonMatte { project, json } => {
             let model = cc_core::runtime::model_path();
             let mut engine = cc_core::runtime::matte_engine()?;
-            let value = cc_core::command::person::matte(
+            let report = cc_core::command::person::matte(
                 &data_dir(cli),
                 project,
                 engine.as_mut(),
                 &model,
                 None,
             )?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
-                if value["skipped"].as_bool().unwrap_or(false) {
+                let summary = &report.report;
+                if summary.skipped {
                     return format!(
                         "person_matte: skipped (fingerprint unchanged) -> {}",
-                        value["preview"].as_str().unwrap_or_default()
+                        summary.preview
                     );
                 }
                 format!(
                     "person_matte: {} frames {}x{}@{:.0} -> {} ({:.1}s)",
-                    value["frames"].as_u64().unwrap_or_default(),
-                    value["width"].as_u64().unwrap_or_default(),
-                    value["height"].as_u64().unwrap_or_default(),
-                    value["fps"].as_f64().unwrap_or_default(),
+                    summary.frames,
+                    summary.width,
+                    summary.height,
+                    summary.fps,
                     cc_core::matte::ALPHA_MOV,
-                    value["elapsed_sec"].as_f64().unwrap_or_default()
+                    summary.elapsed_sec
                 )
             }))
         }

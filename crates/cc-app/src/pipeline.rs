@@ -181,13 +181,14 @@ pub fn person_matte_impl(
 ) -> Result<Value> {
     let mut engine =
         cc_core::command::progress::count_matte_frames(engine, project_id, Some(&on_event));
-    cc_core::command::person::matte_preview(
+    let report = cc_core::command::person::matte_preview(
         data_dir,
         project_id,
         &mut engine,
         model_path,
         Some(&on_event),
-    )
+    )?;
+    Ok(serde_json::to_value(&report)?)
 }
 
 // ---------------------------------------------------------------------------

@@ -428,7 +428,9 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
             }
             let model_path = cc_core::runtime::model_path();
             let mut engine = cc_core::runtime::matte_engine()?;
-            cc_core::command::person::matte(data_dir, &id, engine.as_mut(), &model_path, None)
+            let report =
+                cc_core::command::person::matte(data_dir, &id, engine.as_mut(), &model_path, None)?;
+            Ok(serde_json::to_value(&report)?)
         }
         "person_status" => {
             let id = arg_project_id(args)?;

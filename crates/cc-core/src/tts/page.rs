@@ -73,7 +73,7 @@ fn artifact_rel_path(page: u32) -> String {
 }
 
 fn page_key(page: u32) -> String {
-    format!("tts:{page}")
+    crate::tts::page_stage_key(page)
 }
 
 /// A page whose (re)synthesis failed must not leave its previous artifact or success
