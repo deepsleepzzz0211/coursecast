@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Output;
 
+mod common;
+
 fn cli() -> Command {
     Command::cargo_bin("cc-cli").unwrap()
 }
@@ -47,6 +49,18 @@ fn write_script(dir: &Path) {
     std::fs::write(
         dir.join("script.md"),
         "# 第 1 页\n这是第一页的讲稿内容\n\n---\n\n第二页讲稿\n\n---\n\n第三页讲稿\n",
+    )
+    .unwrap();
+}
+
+/// SAPI speaks with the system default voice; use text it can pronounce on this runner.
+fn write_sapi_script(dir: &Path) {
+    std::fs::write(
+        dir.join("script.md"),
+        common::sapi_text(
+            "# 第 1 页\n这是第一页的讲稿内容\n\n---\n\n第二页讲稿\n\n---\n\n第三页讲稿\n",
+            "# Page 1\nThis is the first page narration.\n\n---\n\nSecond page narration.\n\n---\n\nThird page narration.\n",
+        ),
     )
     .unwrap();
 }
@@ -392,7 +406,7 @@ fn engine_sapi_synthesizes_offline_without_degradation() {
     let id = create_project(tmp.path());
     let dir = tmp.path().join("projects").join(&id);
     set_stage(tmp.path(), &id, Stage::Parsed);
-    write_script(&dir);
+    write_sapi_script(&dir);
 
     // the chain's bottom level requested directly: real PowerShell System.Speech, no key
     let (out, v) = run(
@@ -441,7 +455,7 @@ fn engine_edge_blocked_slides_to_sapi() {
     let id = create_project(tmp.path());
     let dir = tmp.path().join("projects").join(&id);
     set_stage(tmp.path(), &id, Stage::Parsed);
-    write_script(&dir);
+    write_sapi_script(&dir);
 
     // ticket 07: the middle level requested directly, pointed at a dead local port —
     // a blocked unofficial service is a NORMAL case: one degradation event, real SAPI

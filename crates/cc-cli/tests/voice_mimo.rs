@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod common;
+
 const KEY: &str = "sk-e2e-mimo-KEY-77c1";
 
 #[derive(Debug, Clone)]
@@ -128,6 +130,18 @@ fn fixture(tmp: &Path) -> Project {
         mock_base_url: String::new(),
         edge_endpoint: String::new(),
     }
+}
+
+/// SAPI speaks with the system default voice; use text it can pronounce on this runner.
+fn write_sapi_script(dir: &Path) {
+    std::fs::write(
+        dir.join("script.md"),
+        common::sapi_text(
+            "第一页讲稿\n\n---\n\n第二页讲稿\n",
+            "First page narration.\n\n---\n\nSecond page narration.\n",
+        ),
+    )
+    .unwrap();
 }
 
 /// A local port that refuses connections: bind, read the port, drop the listener.
@@ -257,6 +271,7 @@ fn mimo_401_slides_to_sapi_for_the_rest_of_the_run() {
         json!({ "error": { "message": "quota or key invalid" } }),
     );
     let mut project = project;
+    write_sapi_script(&project.dir);
     project.mock_base_url = format!("{}/v1", mock.base_url);
     // ticket 07: the chain is mimo → edge → sapi; point edge at a dead local port so
     // its level fails deterministically and the run observably lands on SAPI
@@ -344,6 +359,7 @@ fn mimo_401_slides_to_sapi_for_the_rest_of_the_run() {
 fn mimo_without_a_stored_key_degrades_to_sapi_and_still_produces_wav() {
     let tmp = tempfile::tempdir().unwrap();
     let mut project = fixture(tmp.path());
+    write_sapi_script(&project.dir);
     // no voice_configure ran: the key file does not exist; edge gets a dead local port
     // so the middle level fails deterministically (ticket 07)
     project.edge_endpoint = format!("ws://127.0.0.1:{}/tc", dead_port());

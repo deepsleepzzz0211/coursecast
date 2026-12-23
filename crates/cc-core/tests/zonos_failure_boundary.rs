@@ -16,6 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 fn dead_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -32,6 +34,11 @@ fn parsed_project_with_script(data_dir: &Path, script: &str) -> (String, std::pa
     project.stage = Stage::Parsed;
     save_project(&project, &pdir).unwrap();
     (id, dir)
+}
+
+/// SAPI speaks with the system default voice; use text it can pronounce on this runner.
+fn sapi_page_script() -> &'static str {
+    common::sapi_text("第一页内容。\n", "First page content.\n")
 }
 
 #[test]
@@ -144,7 +151,7 @@ fn ready_model_start_failure_degrades_synthesis_only_to_sapi_and_preview_errors(
         ..RuntimeConfig::default()
     };
 
-    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (id, dir) = parsed_project_with_script(&data_dir, sapi_page_script());
 
     // Model ready, but service startup fails during chain construction: only offline
     // SAPI is left, and the degradation event names zonos -> sapi with a readable reason.
@@ -205,7 +212,7 @@ fn ready_model_start_failure_degrades_synthesis_only_to_sapi_and_preview_errors(
 fn zonos_http_failure_falls_back_to_sapi_after_retry_exhaustion() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (id, dir) = parsed_project_with_script(&data_dir, sapi_page_script());
 
     // A loopback HTTP endpoint that answers every request with 500: ZONOS spends its
     // full retry budget on page 1 and then the chain slides to SAPI.
@@ -312,7 +319,7 @@ impl TtsEngine for TimeoutZonos {
 fn zonos_page_timeout_falls_back_to_sapi_after_retry_exhaustion() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (id, dir) = parsed_project_with_script(&data_dir, sapi_page_script());
 
     let chain = cc_core::FallbackChain {
         policy: Default::default(),
@@ -353,7 +360,7 @@ fn zonos_page_timeout_falls_back_to_sapi_after_retry_exhaustion() {
 fn construction_fallback_event_is_persisted_even_when_all_pages_are_skipped() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let (id, _dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (id, _dir) = parsed_project_with_script(&data_dir, sapi_page_script());
 
     // First run: a direct SAPI synthesis lands the page (no fallback event).
     let sapi_only = cc_core::FallbackChain {
@@ -452,7 +459,7 @@ fn clone_without_reference_audio_refuses_without_sapi_fallback_or_server_call() 
 fn clone_consent_gate_survives_zonos_construction_fallback_to_sapi() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
+    let (id, dir) = parsed_project_with_script(&data_dir, sapi_page_script());
     let (mut project, pdir) = load_project(&data_dir, &id).unwrap();
     project.tts.zonos_mode = ZonosMode::Clone;
     save_project(&project, &pdir).unwrap();

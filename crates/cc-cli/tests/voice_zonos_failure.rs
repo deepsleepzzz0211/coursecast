@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 fn cli() -> Command {
     Command::cargo_bin("cc-cli").unwrap()
 }
@@ -63,7 +65,10 @@ fn project_fixture(tmp: &tempfile::TempDir) -> (PathBuf, String, PathBuf) {
     let dir = created.dir.clone();
     fs::write(
         dir.join("script.md"),
-        "第一页内容。\n\n---\n\n第二页内容。\n",
+        common::sapi_text(
+            "第一页内容。\n\n---\n\n第二页内容。\n",
+            "First page content.\n\n---\n\nSecond page content.\n",
+        ),
     )
     .unwrap();
     let (mut project, pdir) = cc_core::load_project(&data_dir, &id).unwrap();
