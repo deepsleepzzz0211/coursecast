@@ -15,6 +15,17 @@ pub enum ZonosLanguage {
 }
 
 impl ZonosLanguage {
+    /// Every offered language, Chinese first.
+    pub const ALL: [ZonosLanguage; 2] = [ZonosLanguage::Zh, ZonosLanguage::En];
+
+    /// Display label for catalogs and UI copy.
+    pub fn label(self) -> &'static str {
+        match self {
+            ZonosLanguage::Zh => "中文",
+            ZonosLanguage::En => "英文",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ZonosLanguage::Zh => "zh",
@@ -95,6 +106,47 @@ impl ZonosVoice {
         ZonosVoice::Willow,
         ZonosVoice::Wyatt,
     ];
+
+    /// Display label shown in voice pickers.
+    pub fn label(self) -> &'static str {
+        match self {
+            ZonosVoice::Meilin => "美琳",
+            ZonosVoice::Haoran => "浩然",
+            ZonosVoice::Cillian => "Cillian",
+            ZonosVoice::Imogen => "Imogen",
+            ZonosVoice::Jett => "Jett",
+            ZonosVoice::Morgana => "Morgana",
+            ZonosVoice::Rupert => "Rupert",
+            ZonosVoice::Sakura => "Sakura",
+            ZonosVoice::Savannah => "Savannah",
+            ZonosVoice::Thaddeus => "Thaddeus",
+            ZonosVoice::Willow => "Willow",
+            ZonosVoice::Wyatt => "Wyatt",
+        }
+    }
+
+    /// Short description shown under the voice label.
+    pub fn detail(self) -> &'static str {
+        match self {
+            ZonosVoice::Meilin => "中文女声 · 活力",
+            ZonosVoice::Haoran => "中文男声 · 活力",
+            ZonosVoice::Cillian => "爱尔兰男声",
+            ZonosVoice::Imogen => "英式女声",
+            ZonosVoice::Jett => "活力男声",
+            ZonosVoice::Morgana => "女巫风女声",
+            ZonosVoice::Rupert => "英式男声",
+            ZonosVoice::Sakura => "动漫风女声",
+            ZonosVoice::Savannah => "美式女声",
+            ZonosVoice::Thaddeus => "播音男声",
+            ZonosVoice::Willow => "ASMR 女声",
+            ZonosVoice::Wyatt => "美式男声",
+        }
+    }
+
+    /// True when this voice is the default preset for its language.
+    pub fn is_default(self) -> bool {
+        self.language().default_voice() == self
+    }
 
     /// Stable key stored in project.json and accepted by the shells.
     pub fn as_str(self) -> &'static str {

@@ -6,8 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use cc_app::commands::create_project_impl;
 use cc_app::pipeline::{
-    voice_configure_impl_with, voice_consent_set_impl, voice_reference_sample_impl_with,
-    voice_status_impl_with,
+    voice_catalog_impl, voice_configure_impl_with, voice_consent_set_impl,
+    voice_reference_sample_impl_with, voice_status_impl_with,
 };
 use cc_core::command::voice::PreferencePatch;
 use cc_core::runtime::RuntimeConfig;
@@ -198,4 +198,26 @@ fn reference_sample_reads_only_the_pinned_voice_clip_from_the_model_cache() {
             )
         );
     }
+}
+
+#[test]
+fn step4_voice_catalog_is_the_serialized_core_catalog() {
+    let catalog = voice_catalog_impl().unwrap();
+    assert_eq!(catalog["ok"], true, "{catalog}");
+    assert_eq!(catalog["voices"].as_array().unwrap().len(), 12);
+    assert_eq!(catalog["languages"][0]["id"], "zh");
+    assert_eq!(catalog["languages"][0]["default_voice"], "meilin");
+    assert_eq!(catalog["languages"][1]["id"], "en");
+    assert_eq!(catalog["languages"][1]["default_voice"], "imogen");
+    assert_eq!(catalog["edge_voices"][0]["id"], "xiaoxiao");
+    assert_eq!(catalog["edge_voices"][1]["id"], "yunxi");
+    assert_eq!(catalog["defaults"]["engine"], "zonos");
+    assert_eq!(catalog["defaults"]["zonos_mode"], "preset");
+    assert_eq!(catalog["defaults"]["zonos_voice"], "meilin");
+    assert_eq!(catalog["defaults"]["zonos_language"], "zh");
+    // The app command returns exactly the shared command-layer catalog (single authority).
+    assert_eq!(
+        catalog,
+        serde_json::to_value(cc_core::command::voice::catalog()).unwrap()
+    );
 }

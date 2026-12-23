@@ -15,9 +15,9 @@ use cc_app::commands::{
 use cc_app::pipeline::{
     download_video_impl, final_video_impl, generate_impl, layout_get_impl, layout_set_impl,
     person_matte_impl, person_matte_skip_impl, person_status_impl, person_video_set_impl,
-    voice_configure_impl, voice_consent_get_impl, voice_consent_set_impl, voice_preview_chain_impl,
-    voice_reference_sample_impl, voice_status_impl, zonos_model_prepare_impl,
-    zonos_model_status_impl, EventSink,
+    voice_catalog_impl, voice_configure_impl, voice_consent_get_impl, voice_consent_set_impl,
+    voice_preview_chain_impl, voice_reference_sample_impl, voice_status_impl,
+    zonos_model_prepare_impl, zonos_model_status_impl, EventSink,
 };
 use serde_json::Value;
 use std::io::Write;
@@ -164,6 +164,12 @@ fn script_balance(segments: Vec<String>, page_count: usize) -> Value {
 #[tauri::command]
 fn voice_status(state: tauri::State<'_, AppState>, project_id: String) -> Value {
     to_json(voice_status_impl(&state.data_dir, &project_id))
+}
+
+/// Canonical voice catalog (12 ZONOS presets, languages, defaults, samples).
+#[tauri::command]
+fn voice_catalog() -> Value {
+    to_json(voice_catalog_impl())
 }
 
 #[expect(
@@ -469,6 +475,7 @@ fn main() {
             script_split,
             script_balance,
             voice_status,
+            voice_catalog,
             voice_configure,
             voice_preview,
             voice_reference_sample,

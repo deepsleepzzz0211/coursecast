@@ -7,18 +7,12 @@ import {
   subscribeZonosModelProgress,
 } from "../api";
 import { notify } from "../notify";
-import { normalizeTtsPreference } from "../preference";
 import { wizard } from "../wizard";
-import {
-  ZONOS_VOICES,
-  defaultZonosVoice,
-  zonosLanguageLabel,
-  zonosVoiceLanguage,
-  zonosVoicesFor,
-} from "../zonos";
+import { loadVoiceCatalog, voiceCatalog } from "../voiceCatalog";
 import type {
   EdgeVoice,
   ProjectEntry,
+  TtsPreference,
   VoiceEngineKind,
   ZonosLanguage,
   ZonosMode,
@@ -62,14 +56,18 @@ const modelError = ref<string | null>(null);
 const modelNotReady = ref<string | null>(null);
 const modelProgress = ref<ZonosModelProgressEvent | null>(null);
 
+const catalog = computed(() => voiceCatalog.catalog);
 const isZonosClone = computed(() => engine.value === "zonos" && zonosMode.value === "clone");
-const zonosVoices = computed(() => zonosVoicesFor(zonosLanguage.value));
-const selectedZonosVoiceLabel = computed(() => {
-  const found =
-    zonosVoicesFor(zonosLanguage.value).find((v) => v.id === zonosVoice.value) ??
-    ZONOS_VOICES.find((v) => v.id === zonosVoice.value);
-  return found ? found.label : zonosVoice.value;
-});
+const zonosVoices = computed(
+  () => catalog.value?.voices.filter((v) => v.language === zonosLanguage.value) ?? []
+);
+const selectedZonosVoiceLabel = computed(
+  () =>
+    catalog.value?.voices.find((v) => v.id === zonosVoice.value)?.label ?? zonosVoice.value
+);
+function zonosLanguageLabel(language: ZonosLanguage): string {
+  return catalog.value?.languages.find((l) => l.id === language)?.label ?? language;
+}
 const canPreview = computed(() => {
   if (engine.value === "edge") return true;
   if (engine.value === "mimo") return hasKey.value && !!refName.value && consent.value;
@@ -184,6 +182,7 @@ let unlistenModel: (() => void) | null = null;
 
 onMounted(async () => {
   await subscribeModelProgress();
+  await loadVoiceCatalog();
   await refresh();
   await refreshModelStatus();
   if (inTauri) {
@@ -205,18 +204,14 @@ onUnmounted(() => {
   stopSample();
 });
 
-function applyTts(raw: unknown) {
-  const pref = normalizeTtsPreference(raw);
-  engine.value = pref.engine;
-  edgeVoice.value = pref.edge_voice;
-  zonosMode.value = pref.zonos_mode;
-  zonosLanguage.value = pref.zonos_language;
-  zonosVoice.value = pref.zonos_voice;
-  wizard.engine = pref.engine;
-  wizard.edgeVoice = pref.edge_voice;
-  wizard.zonosMode = pref.zonos_mode;
-  wizard.zonosLanguage = pref.zonos_language;
-  wizard.zonosVoice = pref.zonos_voice;
+/** Adopt the canonical preference returned by cc-core (no local normalization). */
+function applyTts(raw: TtsPreference) {
+  engine.value = raw.engine;
+  edgeVoice.value = raw.edge_voice;
+  zonosMode.value = raw.zonos_mode;
+  zonosLanguage.value = raw.zonos_language;
+  zonosVoice.value = raw.zonos_voice;
+  wizard.applyTts(raw);
 }
 
 function clearPreview() {
@@ -300,18 +295,19 @@ async function refresh() {
   consentLoading.value = false;
 }
 
-async function persistPreference() {
+/**
+ * Persist one raw preference patch through the shared command. cc-core validates the
+ * patch, applies the language/voice coupling and returns the canonical `tts`; the UI
+ * only adopts that result.
+ */
+async function persistPatch(patch: Record<string, unknown>) {
   engineSaving.value = true;
   const v = await call<any>("voice_configure", {
     projectId: props.project.project_id,
-    engine: engine.value,
-    edgeVoice: edgeVoice.value,
-    zonosMode: zonosMode.value,
-    zonosVoice: zonosVoice.value,
-    zonosLanguage: zonosLanguage.value,
+    ...patch,
   });
   if (v.ok) {
-    applyTts(v.tts);
+    applyTts(v.tts as TtsPreference);
   } else {
     notify.error(v.error?.message || "保存配音方式失败");
     await refresh();
@@ -321,49 +317,39 @@ async function persistPreference() {
 
 async function setEngine(value: string | number | boolean | undefined) {
   const next: VoiceEngineKind = value === "zonos" ? "zonos" : value === "edge" ? "edge" : "mimo";
-  engine.value = next;
-  wizard.engine = next;
   stopSample();
   clearPreview();
-  await persistPreference();
+  await persistPatch({ engine: next });
 }
 
 async function setEdgeVoice(value: string | number | boolean | undefined) {
-  const next: EdgeVoice = value === "yunxi" ? "yunxi" : "xiaoxiao";
-  edgeVoice.value = next;
-  wizard.edgeVoice = next;
+  const next = catalog.value?.edge_voices.find((e) => e.id === String(value ?? ""))?.id;
+  if (!next) return;
   clearPreview();
-  await persistPreference();
+  await persistPatch({ edgeVoice: next });
 }
 
 async function setZonosMode(value: string | number | boolean | undefined) {
   const next: ZonosMode = value === "clone" ? "clone" : "preset";
-  zonosMode.value = next;
-  wizard.zonosMode = next;
   stopSample();
   clearPreview();
-  await persistPreference();
+  await persistPatch({ zonosMode: next });
 }
 
 async function setZonosLanguage(value: string | number | boolean | undefined) {
-  const next: ZonosLanguage = value === "en" ? "en" : "zh";
-  zonosLanguage.value = next;
-  zonosVoice.value = defaultZonosVoice(next);
-  wizard.zonosLanguage = next;
-  wizard.zonosVoice = zonosVoice.value;
+  const next = catalog.value?.languages.find((l) => l.id === String(value ?? ""))?.id;
+  if (!next) return;
   stopSample();
   clearPreview();
-  await persistPreference();
+  // Core picks that language's default voice and returns the canonical preference.
+  await persistPatch({ zonosLanguage: next });
 }
 
 async function setZonosVoice(voice: ZonosVoice) {
   if (zonosVoice.value === voice) return;
-  zonosVoice.value = voice;
-  zonosLanguage.value = zonosVoiceLanguage(voice);
-  wizard.zonosVoice = voice;
-  wizard.zonosLanguage = zonosLanguage.value;
   clearPreview();
-  await persistPreference();
+  // Core follows the voice's language and returns the canonical preference.
+  await persistPatch({ zonosVoice: voice });
 }
 
 function stopSample() {
@@ -758,15 +744,16 @@ async function toggleConsent(value: boolean) {
           :disabled="engineSaving"
           @change="setZonosLanguage"
         >
-          <el-radio-button value="zh">中文</el-radio-button>
-          <el-radio-button value="en">English</el-radio-button>
+          <el-radio-button v-for="lang in catalog?.languages ?? []" :key="lang.id" :value="lang.id">
+            {{ lang.label }}
+          </el-radio-button>
         </el-radio-group>
       </section>
 
       <section v-if="zonosMode === 'preset'" class="card">
         <h3>预置音色</h3>
         <p class="hint">
-          共 12 个中英文预置音色，当前语言显示 {{ zonosVoices.length }} 个。点击「原声样本」直接播放内置参考录音，不触发生成推理。
+          共 {{ catalog?.voices.length ?? 0 }} 个中英文预置音色，当前语言显示 {{ zonosVoices.length }} 个。点击「原声样本」直接播放内置参考录音，不触发生成推理。
         </p>
         <ul class="voice-grid">
           <li
@@ -955,8 +942,9 @@ async function toggleConsent(value: boolean) {
         <h3>Edge 音色</h3>
         <p class="hint">选择微软 Edge 朗读的预置音色；无需 Key、无需声音授权。</p>
         <el-radio-group v-model="edgeVoice" :disabled="engineSaving" @change="setEdgeVoice">
-          <el-radio-button value="xiaoxiao">晓晓（女声）</el-radio-button>
-          <el-radio-button value="yunxi">云希（男声）</el-radio-button>
+          <el-radio-button v-for="ev in catalog?.edge_voices ?? []" :key="ev.id" :value="ev.id">
+            {{ ev.label }}
+          </el-radio-button>
         </el-radio-group>
         <p class="hint edge-note">
           Edge 使用非官方在线接口，可能被临时阻断；失败时自动滑到 Windows 系统语音。

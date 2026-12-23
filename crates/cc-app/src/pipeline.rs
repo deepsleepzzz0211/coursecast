@@ -120,6 +120,12 @@ pub fn voice_consent_get_impl(data_dir: &Path, project_id: &str) -> Result<Value
     cc_core::command::voice::consent_get(data_dir, project_id)
 }
 
+/// Step 4: canonical voice catalog (12 ZONOS presets, languages, defaults, samples).
+/// The web renders its option lists from this payload; no voice table lives in the UI.
+pub fn voice_catalog_impl() -> Result<Value> {
+    Ok(serde_json::to_value(cc_core::command::voice::catalog())?)
+}
+
 /// Step 4: read-only status of the ZONOS model cache (shared command layer).
 pub fn zonos_model_status_impl() -> Result<Value> {
     zonos_model_status_impl_with(&RuntimeConfig::from_env())

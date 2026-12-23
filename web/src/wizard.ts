@@ -1,7 +1,7 @@
 import { reactive } from "vue";
 import { call } from "./api";
-import { normalizeTtsPreference } from "./preference";
-import type { EdgeVoice, VoiceEngineKind, ZonosLanguage, ZonosMode, ZonosVoice } from "./types";
+import { voiceCatalog } from "./voiceCatalog";
+import type { EdgeVoice, TtsPreference, VoiceEngineKind, ZonosLanguage, ZonosMode, ZonosVoice } from "./types";
 
 function eligibility(
   consent: boolean,
@@ -36,14 +36,39 @@ export const wizard = reactive({
   projectId: "",
   pageCount: 0,
   consent: false,
-  engine: "zonos" as VoiceEngineKind,
-  edgeVoice: "xiaoxiao" as EdgeVoice,
-  zonosMode: "preset" as ZonosMode,
-  zonosLanguage: "zh" as ZonosLanguage,
-  zonosVoice: "meilin" as ZonosVoice,
+  /** Canonical preference exactly as cc-core returned it; null until loaded. */
+  tts: null as TtsPreference | null,
   hasPerson: false,
   missing: [] as string[],
   loaded: false,
+
+  // Read-through views for templates and gates; values come from core responses.
+  get engine(): VoiceEngineKind {
+    return this.tts?.engine ?? voiceCatalog.catalog?.defaults.engine ?? "mimo";
+  },
+  get edgeVoice(): EdgeVoice {
+    return this.tts?.edge_voice ?? voiceCatalog.catalog?.defaults.edge_voice ?? "xiaoxiao";
+  },
+  get zonosMode(): ZonosMode {
+    return this.tts?.zonos_mode ?? voiceCatalog.catalog?.defaults.zonos_mode ?? "preset";
+  },
+  get zonosLanguage(): ZonosLanguage {
+    return this.tts?.zonos_language ?? voiceCatalog.catalog?.defaults.zonos_language ?? "zh";
+  },
+  get zonosVoice(): ZonosVoice {
+    return this.tts?.zonos_voice ?? voiceCatalog.catalog?.defaults.zonos_voice ?? "meilin";
+  },
+
+  /** Adopt the canonical preference returned by `voice_status` / `voice_configure`. */
+  applyTts(tts: TtsPreference) {
+    this.tts = { ...tts };
+  },
+
+  /** New-project defaults come from the core catalog (`voice_catalog.defaults`). */
+  resetPreference() {
+    const defaults = voiceCatalog.catalog?.defaults;
+    this.tts = defaults ? { ...defaults } : null;
+  },
 
   async refresh(projectId: string) {
     this.projectId = projectId;
@@ -55,16 +80,10 @@ export const wizard = reactive({
     ]);
     this.pageCount = slides.ok ? Number(slides.count || 0) : 0;
     this.consent = voice.ok ? !!voice.consent : false;
-    if (voice.ok) {
-      const tts = normalizeTtsPreference(voice.tts);
-      this.engine = tts.engine;
-      this.edgeVoice = tts.edge_voice;
-      this.zonosMode = tts.zonos_mode;
-      this.zonosLanguage = tts.zonos_language;
-      this.zonosVoice = tts.zonos_voice;
+    if (voice.ok && voice.tts) {
+      this.applyTts(voice.tts as TtsPreference);
     } else {
-      this.engine = "mimo";
-      this.zonosMode = "preset";
+      this.resetPreference();
     }
     this.hasPerson = person.ok ? !!person.has_video : false;
     this.missing = status.ok ? status.missing || [] : [];

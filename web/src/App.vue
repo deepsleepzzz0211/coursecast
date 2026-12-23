@@ -4,6 +4,7 @@ import { ElMessageBox } from "element-plus";
 import { notify } from "./notify";
 import { call, inTauri } from "./api";
 import { wizard } from "./wizard";
+import { loadVoiceCatalog } from "./voiceCatalog";
 import type { ProjectEntry } from "./types";
 import Step1Create from "./steps/Step1Create.vue";
 import Step2Deck from "./steps/Step2Deck.vue";
@@ -84,18 +85,18 @@ async function refreshProjects() {
   loading.value = false;
 }
 
-onMounted(refreshProjects);
+onMounted(async () => {
+  await loadVoiceCatalog();
+  wizard.resetPreference();
+  await refreshProjects();
+});
 
 function onCreated(p: ProjectEntry) {
   active.value = p;
   wizard.projectId = p.project_id;
   wizard.pageCount = 0;
   wizard.consent = false;
-  wizard.engine = "zonos";
-  wizard.edgeVoice = "xiaoxiao";
-  wizard.zonosMode = "preset";
-  wizard.zonosLanguage = "zh";
-  wizard.zonosVoice = "meilin";
+  wizard.resetPreference();
   wizard.hasPerson = false;
   wizard.missing = [];
   wizard.loaded = false;

@@ -13,7 +13,7 @@ import {
   MOCK_REF_AUDIO,
   MOCK_SCRIPT_PAGES,
   MOCK_SLIDES,
-  MOCK_TTS_PREFERENCE,
+  MOCK_VOICE_CATALOG,
   MOCK_VOICE_PREVIEW_TEXT,
   MOCK_ZONOS_MODEL_NOT_READY,
   MOCK_ZONOS_MODEL_PREPARE_EVENTS,
@@ -151,6 +151,8 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
       return { ok: true, project_id: id(), stage: MOCK_PROJECT.stage, missing: [] } as T;
 
     // ---- Step 4 配置声音 ----------------------------------------------------
+    case "voice_catalog":
+      return { ...MOCK_VOICE_CATALOG } as T;
     case "voice_configure": {
       const hasKey = !!args?.apiKey;
       const hasAudio = !!args?.audioPath;
@@ -163,11 +165,26 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
       if (!hasKey && !hasAudio && !hasPreference) {
         fail("invalid_argument", "voice_configure 需要 API Key、参考音频或配音方式至少其一");
       }
-      const language = args?.zonosLanguage === "en" ? "en" : "zh";
+      const defaults = MOCK_VOICE_CATALOG.defaults;
+      const requestedVoice = MOCK_VOICE_CATALOG.voices.find((v) => v.id === args?.zonosVoice);
+      const requestedLanguage = MOCK_VOICE_CATALOG.languages.find(
+        (l) => l.id === args?.zonosLanguage,
+      );
+      const language = requestedVoice
+        ? (MOCK_VOICE_CATALOG.languages.find((l) => l.id === requestedVoice.language) ?? requestedLanguage)
+        : requestedLanguage;
+      const resolvedLanguage = language ?? MOCK_VOICE_CATALOG.languages[0];
       const engine =
         args?.engine === "zonos" || args?.engine === "edge" || args?.engine === "mimo"
           ? args.engine
-          : MOCK_TTS_PREFERENCE.engine;
+          : defaults.engine;
+      const edgeVoice = MOCK_VOICE_CATALOG.edge_voices.some((e) => e.id === args?.edgeVoice)
+        ? args.edgeVoice
+        : defaults.edge_voice;
+      const zonosMode =
+        args?.zonosMode === "clone" || args?.zonosMode === "preset"
+          ? args.zonosMode
+          : defaults.zonos_mode;
       return {
         ok: true,
         api_key_stored: hasKey,
@@ -175,10 +192,10 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
         consent: true,
         tts: {
           engine,
-          edge_voice: args?.edgeVoice === "yunxi" ? "yunxi" : "xiaoxiao",
-          zonos_mode: args?.zonosMode === "clone" ? "clone" : "preset",
-          zonos_voice: args?.zonosVoice || (language === "en" ? "imogen" : "meilin"),
-          zonos_language: language,
+          edge_voice: edgeVoice,
+          zonos_mode: zonosMode,
+          zonos_voice: requestedVoice ? requestedVoice.id : resolvedLanguage.default_voice,
+          zonos_language: resolvedLanguage.id,
         },
       } as T;
     }
@@ -188,15 +205,14 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
         has_key: false,
         ref_audio: MOCK_REF_AUDIO,
         consent: true,
-        tts: { ...MOCK_TTS_PREFERENCE },
+        tts: { ...MOCK_VOICE_CATALOG.defaults },
       } as T;
     case "voice_reference_sample": {
-      const voice = String(args?.voice || "");
+      const voice = MOCK_VOICE_CATALOG.voices.find((v) => v.id === String(args?.voice || ""));
       if (!voice) {
-        fail("invalid_argument", "voice_reference_sample 需要 voice");
+        fail("invalid_argument", "voice_reference_sample 需要目录中的预置音色 voice");
       }
-      const language = voice === "meilin" || voice === "haoran" ? "zh" : "en";
-      return mockReferenceSample(voice, language) as T;
+      return mockReferenceSample(voice.id, voice.language) as T;
     }
     case "voice_preview":
       await sleep(900);

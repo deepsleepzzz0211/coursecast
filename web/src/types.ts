@@ -35,19 +35,8 @@ export type VoiceEngineKind = "zonos" | "mimo" | "edge"
 export type EdgeVoice = "xiaoxiao" | "yunxi"
 export type ZonosMode = "preset" | "clone"
 export type ZonosLanguage = "zh" | "en"
-export type ZonosVoice =
-  | "meilin"
-  | "haoran"
-  | "cillian"
-  | "imogen"
-  | "jett"
-  | "morgana"
-  | "rupert"
-  | "sakura"
-  | "savannah"
-  | "thaddeus"
-  | "willow"
-  | "wyatt"
+/** Voice id from the core-owned voice catalog (`voice_catalog`); the web keeps no list. */
+export type ZonosVoice = string
 
 export interface TtsPreference {
   engine: VoiceEngineKind
@@ -63,6 +52,31 @@ export interface ZonosVoiceOption {
   language: ZonosLanguage
   label: string
   detail: string
+  /** True for the language's default preset voice. */
+  default: boolean
+  /** Relative path of the reference sample inside the model cache. */
+  sample: string
+  sample_mime: string
+}
+
+export interface ZonosLanguageOption {
+  id: ZonosLanguage
+  label: string
+  default_voice: ZonosVoice
+}
+
+export interface EdgeVoiceOption {
+  id: EdgeVoice
+  label: string
+}
+
+/** Core-owned voice catalog (`voice_catalog`): the single authority for option lists. */
+export interface VoiceCatalog {
+  ok: true
+  languages: ZonosLanguageOption[]
+  voices: ZonosVoiceOption[]
+  edge_voices: EdgeVoiceOption[]
+  defaults: TtsPreference
 }
 
 /** Per-file state of the local ZONOS model cache (`zonos_model_status`). */

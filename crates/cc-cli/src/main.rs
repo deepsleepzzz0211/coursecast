@@ -145,6 +145,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show the canonical voice catalog (12 ZONOS presets, languages, defaults, samples)
+    #[command(name = "voice_catalog")]
+    VoiceCatalog {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the ZONOS model cache status (ready, missing and corrupt files)
     #[command(name = "zonos_model_status")]
     ZonosModelStatus {
@@ -813,6 +819,24 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 format!(
                     "voice_consent: granted={}",
                     value["granted"].as_bool().unwrap_or(false)
+                )
+            }))
+        }
+        Cmd::VoiceCatalog { json } => {
+            let catalog = cc_core::command::voice::catalog();
+            let value = serde_json::to_value(&catalog)?;
+            Ok(output(&value, (*json).into(), || {
+                let zh = catalog.voices.iter().filter(|v| v.language == "zh").count();
+                let en = catalog.voices.iter().filter(|v| v.language == "en").count();
+                format!(
+                    "voice_catalog: {} voices (zh {}, en {}), default {}/{}",
+                    catalog.voices.len(),
+                    zh,
+                    en,
+                    value["defaults"]["engine"].as_str().unwrap_or_default(),
+                    value["defaults"]["zonos_voice"]
+                        .as_str()
+                        .unwrap_or_default()
                 )
             }))
         }
