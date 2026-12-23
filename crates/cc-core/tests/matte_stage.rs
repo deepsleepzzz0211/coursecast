@@ -344,7 +344,7 @@ fn despill_clamps_green_only_on_semi_transparent_pixels() {
 fn checkerboard_composite_blends_by_alpha() {
     // one fully transparent pixel (pure checker), one fully opaque (pure color)
     let mut rgba = vec![255u8; 4 * 4 * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[3] = 0;
     }
     rgba[11] = 255; // pixel (2,0): opaque white

@@ -456,7 +456,7 @@ pub fn erode_1px(alpha: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// Despill (PRD §8.5): on semi-transparent (edge) pixels clamp green to max(r, b) so
 /// background color bleeding into the fringe can't tint the composite.
 pub fn despill(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let max_rb = px[0].max(px[2]);
@@ -470,7 +470,7 @@ pub fn despill(rgba: &mut [u8]) {
 /// Composite one frame over a 16px checkerboard (story 16: 棋盘格上的边缘预览).
 /// `out` receives opaque RGBX pixels (X = 255, kept for the rawvideo pipe).
 pub fn composite_checkerboard(rgba: &[u8], w: usize, out: &mut [u8]) {
-    for (i, px) in rgba.chunks_exact(4).enumerate() {
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i % w, i / w);
         let checker = if (x / 16 + y / 16) % 2 == 0 {
             255u8

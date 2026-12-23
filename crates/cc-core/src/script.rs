@@ -325,10 +325,8 @@ fn extract_notes_text(xml: &str) -> String {
                 "fld" => fld_depth += 1,
                 "t" if fld_depth == 0 => in_run_text = true,
                 // a:p (paragraph) flushes the runs accumulated so far
-                "p" => {
-                    if !current.is_empty() {
-                        paragraphs.push(std::mem::take(&mut current));
-                    }
+                "p" if !current.is_empty() => {
+                    paragraphs.push(std::mem::take(&mut current));
                 }
                 _ => {}
             },

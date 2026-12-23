@@ -564,18 +564,16 @@ fn prepare_files(
         }
         let dest = model_dir.join(file.path);
         let file_base = completed_bytes;
-        let mut last_percent = if total_bytes == 0 {
-            100
-        } else {
-            completed_bytes.saturating_mul(100) / total_bytes
-        };
+        let mut last_percent = completed_bytes
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .unwrap_or(100);
         let mut on_bytes = |in_file: u64| {
             let overall = file_base.saturating_add(in_file);
-            let percent = if total_bytes == 0 {
-                100
-            } else {
-                overall.saturating_mul(100) / total_bytes
-            };
+            let percent = overall
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .unwrap_or(100);
             if percent > last_percent || overall >= total_bytes {
                 last_percent = percent;
                 emit_progress(

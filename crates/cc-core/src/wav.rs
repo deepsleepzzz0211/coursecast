@@ -73,8 +73,10 @@ pub fn decode_mono_pcm16(bytes: &[u8]) -> Result<Vec<i16>> {
             .ok_or_else(|| Error::InvalidWav("data chunk truncated".into()))?;
         if &bytes[i..i + 4] == b"data" {
             return Ok(bytes[body..end]
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect());
         }
         i = end + (size & 1);

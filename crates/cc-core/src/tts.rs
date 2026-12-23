@@ -132,11 +132,22 @@ impl TtsEngine for FakeTtsEngine {
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if self
-            .slow_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        let mut current = self.slow_remaining.load(Ordering::SeqCst);
+        let decremented = loop {
+            if current == 0 {
+                break false;
+            }
+            match self.slow_remaining.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => current = actual,
+            }
+        };
+        if decremented {
             std::thread::sleep(self.slow_delay);
         }
         if let Some(marker) = &self.fail_marker {

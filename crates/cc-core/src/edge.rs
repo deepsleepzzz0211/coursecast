@@ -505,10 +505,8 @@ fn words_le4_even(data: &[u8]) -> Vec<u32> {
     let pad_len = (4 - (data.len() % 4)) % 4;
     let full_len = data.len() - (data.len() % 4);
     let mut words = Vec::with_capacity((data.len() + pad_len) / 4 + 1);
-    for chunk in data[..full_len].chunks_exact(4) {
-        words.push(u32::from_le_bytes(
-            chunk.try_into().expect("chunks_exact(4) yields four bytes"),
-        ));
+    for chunk in data[..full_len].as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(*chunk));
     }
     if pad_len > 0 {
         let mut tail = [0u8; 4];

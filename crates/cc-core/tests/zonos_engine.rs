@@ -1095,8 +1095,8 @@ async fn clone_mode_caches_the_speaker_embedding_and_reuses_it_across_chunks() {
         );
         let data = &npy[10 + dict_len..];
         assert_eq!(data.len(), 192 * 4);
-        for (i, chunk) in data.chunks_exact(4).enumerate() {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_le_bytes(*chunk);
             let expected = ((i + 1) as f64 / 1000.0) as f32;
             assert!(
                 (value - expected).abs() < 1e-6,
