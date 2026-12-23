@@ -23,27 +23,10 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Fixed sample sentence for 试听克隆效果 (PRD §4.2 Step3).
-pub const SAMPLE_TEXT: &str = "大家好，欢迎来到我的课程，这就是我克隆出来的声音。";
-/// Fixed Chinese sample sentence for ZONOS 试听当前配置.
-pub const ZONOS_SAMPLE_TEXT_ZH: &str = "大家好，欢迎来到我的课程，现在为你试听本地语音合成的效果。";
-/// Fixed English sample sentence for ZONOS 试听当前配置.
-pub const ZONOS_SAMPLE_TEXT_EN: &str =
-    "Hello, and welcome to my course. This is a preview of my local voice synthesis.";
+pub use crate::voice_chain::{SAMPLE_TEXT, ZONOS_SAMPLE_TEXT_EN, ZONOS_SAMPLE_TEXT_ZH};
 
 /// The landed preview artifact, relative to the project directory.
 pub const VOICE_PREVIEW_WAV: &str = "work/voice_preview.wav";
-
-fn preview_text(project: &crate::Project, engine_name: &str) -> &'static str {
-    if engine_name == "zonos" {
-        match project.tts.zonos_language {
-            ZonosLanguage::Zh => ZONOS_SAMPLE_TEXT_ZH,
-            ZonosLanguage::En => ZONOS_SAMPLE_TEXT_EN,
-        }
-    } else {
-        SAMPLE_TEXT
-    }
-}
 
 /// Build the chain for `preference` and synthesize through the shared command path.
 /// An explicit `zonos` preference takes its mode/voice/language from the project's
@@ -393,14 +376,15 @@ pub fn reference_sample_with_config(voice: ZonosVoice, runtime: &RuntimeConfig) 
 }
 
 /// 试听克隆效果: synthesize the fixed sample sentence with `engine` and land it at
-/// work/voice_preview.wav for the embedded player. ZONOS uses the fixed sample sentence
-/// of the project language; clone engines require the consent gate.
+/// work/voice_preview.wav for the embedded player. The sample sentence and the clone
+/// consent gate come from the voice-chain preview policy; clone engines require the
+/// consent gate.
 pub fn preview(data_dir: &Path, project_id: &str, engine: &dyn TtsEngine) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
     if engine.requires_voice_clone_consent() {
         require_voice_clone_consent(&dir)?;
     }
-    let text = preview_text(&project, engine.name());
+    let text = voice_chain::preview_text(&project.tts, engine.kind());
     let ref_path = dir.join("source").join("voice_ref.wav");
     let request = TtsRequest {
         text: text.to_string(),
@@ -412,34 +396,18 @@ pub fn preview(data_dir: &Path, project_id: &str, engine: &dyn TtsEngine) -> Res
     preview_result(project_id, &dir, text, &bytes)
 }
 
-/// ZONOS preview never slides down to SAPI: hearing a system voice instead of the
-/// chosen local voice is worse than an explicit error. A construction-time fallback
-/// from ZONOS (`events` carries `from: zonos`) means the service could not start; the
-/// original ZONOS failure is surfaced instead of using the SAPI engine left in the chain.
-fn zonos_chain_error(reason: &str) -> Error {
-    let prefix = "engine `zonos` failed: ";
-    Error::EngineFailure {
-        engine: "zonos".into(),
-        message: reason.strip_prefix(prefix).unwrap_or(reason).to_string(),
-    }
-}
-
-/// Preview through the production fallback chain. MiMo/Edge chains try engines in order
-/// and land the first result; a ZONOS chain tries only ZONOS and never falls back to
-/// SAPI. A chain that includes a clone engine (MiMo or ZONOS clone) requires the consent
-/// gate; ZONOS preset preview needs none.
+/// Preview through the production fallback chain. The preview plan (sample sentence,
+/// degradation policy, consent gate) is decided by the voice-chain module: MiMo/Edge
+/// chains try engines in order and land the first result; a ZONOS chain tries only
+/// ZONOS and never falls back to SAPI. A chain that includes a clone engine (MiMo or
+/// ZONOS clone) requires the consent gate; ZONOS preset preview needs none.
 pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
-    if voice_chain::requires_clone_consent(&project.tts, chain) {
+    let plan = voice_chain::preview_plan(&project.tts, chain);
+    if plan.requires_clone_consent {
         require_voice_clone_consent(&dir)?;
     }
-    let zonos_chain = chain.engines.iter().any(|e| e.name() == "zonos")
-        || chain.events.iter().any(|e| e.from == "zonos");
-    let text = chain
-        .engines
-        .first()
-        .map(|e| preview_text(&project, e.name()))
-        .unwrap_or(SAMPLE_TEXT);
+    let text = plan.text;
     let ref_path = dir.join("source").join("voice_ref.wav");
     let request = TtsRequest {
         text: text.to_string(),
@@ -447,28 +415,26 @@ pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -
         rate: 1.0,
         reference_audio: ref_path.is_file().then(|| ref_path.clone()),
     };
-    if zonos_chain {
-        if let Some(engine) = chain.engines.iter().find(|e| e.name() == "zonos") {
+    match plan.policy {
+        voice_chain::PreviewPolicy::ZonosOnly => {
+            let Some(engine) = voice_chain::zonos_engine(chain) else {
+                return Err(voice_chain::zonos_preview_error(chain));
+            };
             let bytes = engine.synthesize(&request)?;
-            return preview_result(project_id, &dir, text, &bytes);
+            preview_result(project_id, &dir, text, &bytes)
         }
-        let reason = chain
-            .events
-            .iter()
-            .rev()
-            .find(|e| e.from == "zonos")
-            .map(|e| e.reason.clone())
-            .unwrap_or_else(|| "ZONOS 服务不可用".to_string());
-        return Err(zonos_chain_error(&reason));
-    }
-    let mut last_error = None;
-    for engine in &chain.engines {
-        match engine.synthesize(&request) {
-            Ok(bytes) => return preview_result(project_id, &dir, text, &bytes),
-            Err(err) => last_error = Some(err),
+        voice_chain::PreviewPolicy::FirstSuccess => {
+            let mut last_error = None;
+            for engine in &chain.engines {
+                match engine.synthesize(&request) {
+                    Ok(bytes) => return preview_result(project_id, &dir, text, &bytes),
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            Err(last_error
+                .unwrap_or_else(|| Error::InvalidArgument("没有可用的语音引擎，无法试听".into())))
         }
     }
-    Err(last_error.unwrap_or_else(|| Error::InvalidArgument("没有可用的语音引擎，无法试听".into())))
 }
 
 fn preview_result(project_id: &str, dir: &Path, text: &str, bytes: &[u8]) -> Result<Value> {

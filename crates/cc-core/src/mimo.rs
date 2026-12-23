@@ -135,6 +135,10 @@ impl TtsEngine for MimoEngine {
         "mimo"
     }
 
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Mimo
+    }
+
     fn model(&self) -> String {
         MIMO_MODEL.to_string()
     }

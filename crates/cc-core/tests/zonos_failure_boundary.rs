@@ -292,6 +292,10 @@ impl TtsEngine for TimeoutZonos {
         "zonos"
     }
 
+    fn kind(&self) -> TtsEngineKind {
+        TtsEngineKind::Zonos
+    }
+
     fn model(&self) -> String {
         "zonos-test-timeout".to_string()
     }

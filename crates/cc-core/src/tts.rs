@@ -40,6 +40,12 @@ pub trait TtsEngine: Send + Sync {
     /// Model identifier, e.g. "fake-sine-24k", "mimo-v2.5-tts-voiceclone". Engines with
     /// dynamic identities (voice/mode/language) return a composed string.
     fn model(&self) -> String;
+    /// Engine family, used by the voice-chain preview policy and diagnostics. Real
+    /// engines override this; test doubles that do not represent a family keep the
+    /// generic default (and the generic preview sample sentence).
+    fn kind(&self) -> TtsEngineKind {
+        TtsEngineKind::Fake
+    }
     /// Synthesize one page. Must not touch the caller's artifact paths; the caller owns
     /// artifact storage so failed attempts never leave partial files behind (the SAPI
     /// engine's own private temp file is the one sanctioned exception).

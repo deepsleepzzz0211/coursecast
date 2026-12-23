@@ -152,6 +152,10 @@ impl TtsEngine for SapiEngine {
         "sapi"
     }
 
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Sapi
+    }
+
     fn model(&self) -> String {
         "system-speech".to_string()
     }

@@ -436,6 +436,10 @@ impl TtsEngine for EdgeEngine {
         "edge"
     }
 
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Edge
+    }
+
     fn model(&self) -> String {
         self.voice.neural_name().to_string()
     }

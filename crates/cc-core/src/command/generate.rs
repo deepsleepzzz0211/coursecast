@@ -31,6 +31,10 @@ impl TtsEngine for CountingTts {
         self.inner.model()
     }
 
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        self.inner.kind()
+    }
+
     fn requires_voice_clone_consent(&self) -> bool {
         self.inner.requires_voice_clone_consent()
     }

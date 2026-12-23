@@ -15,8 +15,16 @@ use crate::error::{Error, Result};
 use crate::project::{FallbackEvent, TtsPreference, VoiceEngine};
 use crate::runtime::{self, RuntimeConfig};
 use crate::tts::{FakeTtsEngine, TtsEngine, TtsEngineKind};
-use crate::zonos::{ZonosConfig, ZonosMode};
+use crate::zonos::{ZonosConfig, ZonosLanguage, ZonosMode};
 use std::sync::Arc;
+
+/// Fixed sample sentence for 试听克隆效果 (PRD §4.2 Step3).
+pub const SAMPLE_TEXT: &str = "大家好，欢迎来到我的课程，这就是我克隆出来的声音。";
+/// Fixed Chinese sample sentence for ZONOS 试听当前配置.
+pub const ZONOS_SAMPLE_TEXT_ZH: &str = "大家好，欢迎来到我的课程，现在为你试听本地语音合成的效果。";
+/// Fixed English sample sentence for ZONOS 试听当前配置.
+pub const ZONOS_SAMPLE_TEXT_EN: &str =
+    "Hello, and welcome to my course. This is a preview of my local voice synthesis.";
 
 /// The real fallback registry order: MiMo → Edge → SAPI.
 pub const REAL_REGISTRY: [TtsEngineKind; 3] = [
@@ -32,6 +40,17 @@ pub struct ChainPolicy {
     pub requested: Option<TtsEngineKind>,
     /// Engines that were requested but could not be constructed and degraded away.
     pub degraded_from: Vec<TtsEngineKind>,
+    /// Structured failure message of the requested engine's degradation, if any (the
+    /// raw error message, without the `engine .. failed:` display prefix).
+    pub degrade_reason: Option<String>,
+}
+
+/// The underlying failure message of an engine construction error (no display prefix).
+fn failure_message(err: &Error) -> String {
+    match err {
+        Error::EngineFailure { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// The TTS fallback chain (ticket 06 三级降级链): engines in preference order plus the
@@ -131,6 +150,7 @@ pub fn for_preference(
         let mut policy = ChainPolicy {
             requested: Some(TtsEngineKind::Zonos),
             degraded_from: Vec::new(),
+            degrade_reason: None,
         };
         match build_engine(TtsEngineKind::Zonos, edge_voice, zonos, runtime) {
             Ok(engine) => engines.push(engine),
@@ -140,6 +160,7 @@ pub fn for_preference(
             Err(err @ Error::ModelNotReady { .. }) => return Err(err),
             Err(err) => {
                 policy.degraded_from.push(TtsEngineKind::Zonos);
+                policy.degrade_reason = Some(failure_message(&err));
                 events.push(FallbackEvent {
                     from: TtsEngineKind::Zonos.as_str().to_string(),
                     to: TtsEngineKind::Sapi.as_str().to_string(),
@@ -168,6 +189,7 @@ pub fn for_preference(
     let mut policy = ChainPolicy {
         requested: Some(preference),
         degraded_from: Vec::new(),
+        degrade_reason: None,
     };
     for (i, kind) in REAL_REGISTRY.iter().enumerate().skip(start) {
         match build_engine(*kind, edge_voice, zonos, runtime) {
@@ -175,6 +197,9 @@ pub fn for_preference(
             Err(err) => match REAL_REGISTRY.get(i + 1) {
                 Some(next) => {
                     policy.degraded_from.push(*kind);
+                    if i == start {
+                        policy.degrade_reason = Some(failure_message(&err));
+                    }
                     events.push(FallbackEvent {
                         from: kind.as_str().to_string(),
                         to: next.as_str().to_string(),
@@ -243,6 +268,95 @@ pub fn requires_clone_consent(tts: &TtsPreference, chain: &FallbackChain) -> boo
         .any(|engine| engine.requires_voice_clone_consent())
         || (tts.zonos_mode == ZonosMode::Clone
             && chain.policy.degraded_from.contains(&TtsEngineKind::Zonos))
+}
+
+/// How a preview run walks a chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewPolicy {
+    /// Try the chain engines in order; the first successful synthesis lands the preview.
+    FirstSuccess,
+    /// ZONOS preview never slides down to SAPI: hearing a system voice instead of the
+    /// chosen local voice is worse than an explicit error. Only a ZONOS engine may
+    /// speak; a chain whose ZONOS level degraded during construction surfaces the
+    /// recorded ZONOS failure instead.
+    ZonosOnly,
+}
+
+/// Preview decision produced by the voice-chain module; callers only consume it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewPlan {
+    /// Sample sentence to synthesize.
+    pub text: &'static str,
+    /// Degradation policy for walking the chain.
+    pub policy: PreviewPolicy,
+    /// True when the clone consent gate must pass before previewing.
+    pub requires_clone_consent: bool,
+}
+
+/// Preview sample sentence: ZONOS previews speak the project language's fixed sample
+/// sentence; every other engine uses the generic clone sample sentence.
+pub fn preview_text(tts: &TtsPreference, kind: TtsEngineKind) -> &'static str {
+    match kind {
+        TtsEngineKind::Zonos => match tts.zonos_language {
+            ZonosLanguage::Zh => ZONOS_SAMPLE_TEXT_ZH,
+            ZonosLanguage::En => ZONOS_SAMPLE_TEXT_EN,
+        },
+        _ => SAMPLE_TEXT,
+    }
+}
+
+/// True when a ZONOS level was requested or kept in this chain (structured facts only).
+fn chain_involves_zonos(chain: &FallbackChain) -> bool {
+    chain
+        .engines
+        .iter()
+        .any(|engine| engine.kind() == TtsEngineKind::Zonos)
+        || chain.policy.degraded_from.contains(&TtsEngineKind::Zonos)
+}
+
+/// Decide the preview sample text, degradation policy and consent gate for a chain.
+pub fn preview_plan(tts: &TtsPreference, chain: &FallbackChain) -> PreviewPlan {
+    let zonos = chain_involves_zonos(chain);
+    let text_kind = if zonos {
+        TtsEngineKind::Zonos
+    } else {
+        chain
+            .engines
+            .first()
+            .map(|engine| engine.kind())
+            .unwrap_or(TtsEngineKind::Fake)
+    };
+    PreviewPlan {
+        text: preview_text(tts, text_kind),
+        policy: if zonos {
+            PreviewPolicy::ZonosOnly
+        } else {
+            PreviewPolicy::FirstSuccess
+        },
+        requires_clone_consent: requires_clone_consent(tts, chain),
+    }
+}
+
+/// The live ZONOS engine in a chain, if construction kept it.
+pub fn zonos_engine(chain: &FallbackChain) -> Option<&Arc<dyn TtsEngine>> {
+    chain
+        .engines
+        .iter()
+        .find(|engine| engine.kind() == TtsEngineKind::Zonos)
+}
+
+/// User-facing error for a ZONOS preview whose engine degraded during chain
+/// construction: the structured failure recorded in the chain policy.
+pub fn zonos_preview_error(chain: &FallbackChain) -> Error {
+    let message = chain
+        .policy
+        .degrade_reason
+        .clone()
+        .unwrap_or_else(|| "ZONOS 服务不可用".to_string());
+    Error::EngineFailure {
+        engine: "zonos".into(),
+        message,
+    }
 }
 
 #[cfg(test)]
@@ -464,5 +578,65 @@ mod tests {
         let chain = for_override(TtsEngineKind::Zonos, Some(&en_tts), &live).unwrap();
         assert!(chain.engines[0].model().contains("voice=imogen"));
         assert!(chain.engines[0].model().contains("language=en"));
+    }
+
+    #[test]
+    fn preview_plan_picks_language_sample_for_zonos_and_generic_sample_otherwise() {
+        let zh_tts = TtsPreference::new_project_default();
+        let en_tts = TtsPreference {
+            zonos_language: ZonosLanguage::En,
+            zonos_voice: ZonosVoice::Imogen,
+            ..TtsPreference::new_project_default()
+        };
+        let live = explicit_url_runtime();
+        let zh_chain = for_project(&zh_tts, &live).unwrap();
+        let plan = preview_plan(&zh_tts, &zh_chain);
+        assert_eq!(plan.text, ZONOS_SAMPLE_TEXT_ZH);
+        assert_eq!(plan.policy, PreviewPolicy::ZonosOnly);
+        assert!(!plan.requires_clone_consent);
+
+        let en_chain = for_project(&en_tts, &live).unwrap();
+        let plan = preview_plan(&en_tts, &en_chain);
+        assert_eq!(plan.text, ZONOS_SAMPLE_TEXT_EN);
+
+        let edge_tts = TtsPreference {
+            engine: VoiceEngine::Edge,
+            ..TtsPreference::default()
+        };
+        let edge_chain = for_project(&edge_tts, &live).unwrap();
+        let plan = preview_plan(&edge_tts, &edge_chain);
+        assert_eq!(plan.text, SAMPLE_TEXT);
+        assert_eq!(plan.policy, PreviewPolicy::FirstSuccess);
+        assert!(!plan.requires_clone_consent);
+    }
+
+    #[test]
+    fn preview_plan_for_degraded_zonos_keeps_zonos_only_policy_and_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone_tts = TtsPreference {
+            engine: VoiceEngine::Zonos,
+            zonos_mode: ZonosMode::Clone,
+            ..TtsPreference::new_project_default()
+        };
+        let runtime = failing_service_runtime(tmp.path());
+        let chain = for_project(&clone_tts, &runtime).unwrap();
+        let plan = preview_plan(&clone_tts, &chain);
+        assert_eq!(plan.policy, PreviewPolicy::ZonosOnly);
+        assert!(plan.requires_clone_consent);
+        assert_eq!(plan.text, ZONOS_SAMPLE_TEXT_ZH);
+        assert!(zonos_engine(&chain).is_none());
+        let err = zonos_preview_error(&chain);
+        assert_eq!(err.code(), "engine_error", "{err}");
+        match err {
+            Error::EngineFailure { engine, message } => {
+                assert_eq!(engine, "zonos");
+                assert!(message.contains("CC_ZONOS_SERVER"), "{message}");
+                assert!(
+                    !message.contains("engine `zonos` failed:"),
+                    "the structured reason carries no display prefix: {message}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
     }
 }

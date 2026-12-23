@@ -764,6 +764,10 @@ impl TtsEngine for ZonosEngine {
         "zonos"
     }
 
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Zonos
+    }
+
     fn model(&self) -> String {
         self.config.model_id()
     }
