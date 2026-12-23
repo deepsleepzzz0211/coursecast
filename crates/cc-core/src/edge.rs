@@ -29,7 +29,6 @@
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
-use crate::{ffmpeg, wav};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -394,34 +393,14 @@ impl EdgeEngine {
             })?
     }
 
-    /// mp3 stream → pipeline wav via the shared ffmpeg ingest path (private temp files
-    /// only — the sanctioned SAPI-style exception to the no-filesystem engine rule —
-    /// removed on every path).
+    /// mp3 stream → pipeline wav through the shared audio-finish module (bytes in,
+    /// validated bytes out; private temp files live in the runtime temp dir).
     fn mp3_to_pipeline_wav(&self, mp3: &[u8]) -> Result<Vec<u8>> {
-        let id = uuid::Uuid::new_v4().simple();
-        let src = self.runtime.temp_dir.join(format!("cc-edge-{id}.mp3"));
-        let dest = self.runtime.temp_dir.join(format!("cc-edge-{id}.wav"));
-        let result = (|| {
-            std::fs::write(&src, mp3)
-                .map_err(|e| failure(format!("cannot write temp mp3: {e}")))?;
-            ffmpeg::normalize_to_tts_wav_with(&self.runtime, &src, &dest)?;
-            let bytes = std::fs::read(&dest)
-                .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
-            let info = wav::parse_wav(&bytes)?;
-            if (info.sample_rate, info.channels, info.bits_per_sample)
-                != (wav::TTS_SAMPLE_RATE, 1, 16)
-            {
-                // defensive: ffmpeg was told exactly this; a mismatch means a broken build
-                return Err(failure(format!(
-                    "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-                    info.sample_rate, info.channels, info.bits_per_sample
-                )));
-            }
-            Ok(bytes)
-        })();
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dest);
-        result
+        crate::audio_finish::finish(
+            &self.runtime,
+            crate::audio_finish::AudioPayload::with_extension(mp3, "mp3"),
+            crate::audio_finish::FinishOption::PipelineWav,
+        )
     }
 }
 

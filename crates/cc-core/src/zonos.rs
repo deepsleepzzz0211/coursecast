@@ -25,10 +25,11 @@
 //! Like MiMo/Edge, the engine is driven on plain threads (`tts::call_with_timeout`):
 //! each synthesize call lazily builds the blocking HTTP client.
 
+use crate::audio_finish::{self, AudioPayload, FinishOption};
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
-use crate::{ffmpeg, wav};
+use crate::wav;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -590,33 +591,14 @@ impl ZonosEngine {
         Ok(bytes.to_vec())
     }
 
-    /// 44.1 kHz server WAV → pipeline 24 kHz mono pcm_s16le WAV via the shared ffmpeg
-    /// ingest path (private temp files only, removed on every path).
+    /// 44.1 kHz server WAV → pipeline 24 kHz mono pcm_s16le WAV through the shared
+    /// audio-finish module (bytes in, validated bytes out).
     fn normalize_to_pipeline_wav(&self, raw: &[u8]) -> Result<Vec<u8>> {
-        let id = uuid::Uuid::new_v4().simple();
-        let src = self.runtime.temp_dir.join(format!("cc-zonos-{id}.wav"));
-        let dest = self.runtime.temp_dir.join(format!("cc-zonos-{id}-24k.wav"));
-        let result = (|| {
-            std::fs::write(&src, raw)
-                .map_err(|e| failure(format!("cannot write temp wav: {e}")))?;
-            ffmpeg::normalize_to_tts_wav_with(&self.runtime, &src, &dest)?;
-            let bytes = std::fs::read(&dest)
-                .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
-            let info = wav::parse_wav(&bytes)?;
-            if (info.sample_rate, info.channels, info.bits_per_sample)
-                != (wav::TTS_SAMPLE_RATE, 1, 16)
-            {
-                // defensive: ffmpeg was told exactly this; a mismatch means a broken build
-                return Err(failure(format!(
-                    "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-                    info.sample_rate, info.channels, info.bits_per_sample
-                )));
-            }
-            Ok(bytes)
-        })();
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dest);
-        result
+        audio_finish::finish(
+            &self.runtime,
+            AudioPayload::wav(raw),
+            FinishOption::PipelineWav,
+        )
     }
 
     /// Clone speaker as a cached embedding payload, computed once per reference audio:
@@ -700,38 +682,14 @@ impl ZonosEngine {
     }
 
     /// Page loudness normalization (EBU R128): dynamic pass evens out the within-page
-    /// fade, measured linear trim lands the page on the target loudness. Private temp
-    /// files only, removed on every path.
+    /// fade, measured linear trim lands the page on the target loudness, through the
+    /// shared audio-finish module.
     fn normalize_page_loudness(&self, page: &[u8]) -> Result<Vec<u8>> {
-        let id = uuid::Uuid::new_v4().simple();
-        let src = self
-            .runtime
-            .temp_dir
-            .join(format!("cc-zonos-{id}-page.wav"));
-        let dest = self
-            .runtime
-            .temp_dir
-            .join(format!("cc-zonos-{id}-loud.wav"));
-        let result = (|| {
-            std::fs::write(&src, page)
-                .map_err(|e| failure(format!("cannot write temp wav: {e}")))?;
-            ffmpeg::normalize_loudness_tts_wav_with(&self.runtime, &src, &dest)?;
-            let bytes = std::fs::read(&dest)
-                .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
-            let info = wav::parse_wav(&bytes)?;
-            if (info.sample_rate, info.channels, info.bits_per_sample)
-                != (wav::TTS_SAMPLE_RATE, 1, 16)
-            {
-                return Err(failure(format!(
-                    "loudness pass produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-                    info.sample_rate, info.channels, info.bits_per_sample
-                )));
-            }
-            Ok(bytes)
-        })();
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dest);
-        result
+        audio_finish::finish(
+            &self.runtime,
+            AudioPayload::wav(page),
+            FinishOption::Loudness,
+        )
     }
 }
 

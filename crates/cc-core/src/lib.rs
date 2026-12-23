@@ -1,6 +1,7 @@
 //! cc-core: CourseCast business core. No UI, no protocol — the CLI / MCP / Tauri shells
 //! are thin wrappers over this crate (spec "Cargo workspace 四 crate").
 
+pub mod audio_finish;
 pub mod cleanup;
 pub mod command;
 pub mod consent;

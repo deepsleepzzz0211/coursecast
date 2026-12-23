@@ -49,21 +49,15 @@ pub fn configure_reference_audio_with(
     }
     let dest = dir.join("source").join("voice_ref.wav");
     std::fs::create_dir_all(dir.join("source"))?;
-    let tmp = dest.with_extension("wav.tmp");
 
-    crate::ffmpeg::normalize_to_tts_wav_with(runtime, src, &tmp)?;
-
-    let bytes = std::fs::read(&tmp)?;
+    let bytes = crate::audio_finish::finish_file(
+        runtime,
+        src,
+        crate::audio_finish::FinishOption::PipelineWav,
+    )?;
     let info = wav::parse_wav(&bytes)?;
-    if info.sample_rate != wav::TTS_SAMPLE_RATE || info.channels != 1 || info.bits_per_sample != 16
-    {
-        // defensive: ffmpeg was told exactly this; a mismatch means a broken build
-        std::fs::remove_file(&tmp).ok();
-        return Err(Error::InvalidWav(format!(
-            "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-            info.sample_rate, info.channels, info.bits_per_sample
-        )));
-    }
+    let tmp = dest.with_extension("wav.tmp");
+    std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, &dest)?;
 
     Ok(RefAudioInfo {
