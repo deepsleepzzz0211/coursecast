@@ -38,7 +38,10 @@ pub fn prepare(progress: Option<&ModelProgressSink>) -> Result<Value> {
 }
 
 /// Explicitly prepare the ZONOS model cache from an explicit runtime configuration.
-pub fn prepare_with(runtime: &RuntimeConfig, progress: Option<&ModelProgressSink>) -> Result<Value> {
+pub fn prepare_with(
+    runtime: &RuntimeConfig,
+    progress: Option<&ModelProgressSink>,
+) -> Result<Value> {
     let report = zonos_model::prepare_in(runtime, &runtime.zonos_model_dir, progress)?;
     Ok(prepare_json(&report, &runtime.zonos_mirror_base))
 }

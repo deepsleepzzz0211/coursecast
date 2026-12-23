@@ -1,24 +1,19 @@
 //! API key storage (ticket 05): the MiMo key lives in the Windows Credential Manager
 //! (keyring crate), per spec 权限边界 — never in project.json, logs or command output.
 //!
-//! Test seam: setting `CC_CREDENTIALS_FILE` redirects storage to that plaintext file.
-//! Tests only — integration tests need the key to survive across child processes, which
-//! the in-process OS store API cannot offer a hermetic substitute for. Production never
-//! sets the variable and always lands in the credential manager.
+//! Test seam: `RuntimeConfig::credentials_file` (`CC_CREDENTIALS_FILE`) redirects storage
+//! to that plaintext file through the `*_in` functions. Tests only — integration tests
+//! need the key to survive across child processes, which the in-process OS store API
+//! cannot offer a hermetic substitute for. Production leaves it unset and always lands
+//! in the credential manager.
 
 use crate::error::{Error, Result};
-use std::path::PathBuf;
 
 const SERVICE: &str = "CourseCast";
 const USER: &str = "mimo-api-key";
 
 fn credential_store_error(e: keyring::Error) -> Error {
     Error::CredentialStore(e.to_string())
-}
-
-/// Test seam target, if set.
-fn file_seam() -> Option<PathBuf> {
-    std::env::var_os("CC_CREDENTIALS_FILE").map(PathBuf::from)
 }
 
 /// Store the MiMo key using an explicit credential-file seam (None = OS store).
@@ -56,14 +51,4 @@ fn entry() -> Result<&'static keyring::Entry> {
         .get_or_init(|| keyring::Entry::new(SERVICE, USER).map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| Error::CredentialStore(e.clone()))
-}
-
-/// Store (or overwrite) the MiMo API key.
-pub fn store_api_key(key: &str) -> Result<()> {
-    store_api_key_in(file_seam().as_deref(), key)
-}
-
-/// The stored key, or `None` when none was configured yet.
-pub fn read_api_key() -> Result<Option<String>> {
-    read_api_key_in(file_seam().as_deref())
 }

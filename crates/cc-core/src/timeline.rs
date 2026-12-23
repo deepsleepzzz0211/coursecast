@@ -106,6 +106,15 @@ pub struct TimelineSummary {
 /// Run the timeline stage: measure per-page audio, write concat.txt + voice_full.wav,
 /// record the fingerprint in project.json. Caller must hold the project lock.
 pub fn run_locked(project: &mut Project, dir: &Path) -> Result<TimelineSummary> {
+    run_locked_with(project, dir, &crate::runtime::RuntimeConfig::from_env())
+}
+
+/// Like [`run_locked`], spawning the runtime's ffmpeg binary.
+pub fn run_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    runtime: &crate::runtime::RuntimeConfig,
+) -> Result<TimelineSummary> {
     // 1. discover per-page audio: contiguous slide_NNN.wav from 001
     let mut durations = Vec::new();
     let mut page = 1u32;
@@ -184,7 +193,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<TimelineSummary> 
 
     // 4. voice_full.wav: single ffmpeg call, pages joined by g silence, end fade
     let args = build_audio_args(dir, &plan);
-    ffmpeg::run(&args)?;
+    ffmpeg::run_with(runtime, &args)?;
 
     // 5. fingerprint + stage record into project.json. depends_on binds the track to the
     //    per-page tts fingerprints it was built from (PRD §6.6.1) — a page re-synthesized

@@ -17,15 +17,18 @@ use cc_core::{
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Serializes tests that mutate `CC_ZONOS_BASE_URL` (process-global).
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Runtime configuration pointing at a mock ZONOS service: explicit base URL and the
+/// debug-build model readiness seam — no process environment is touched.
+fn runtime_for(base_url: &str) -> cc_core::runtime::RuntimeConfig {
+    cc_core::runtime::RuntimeConfig {
+        zonos_base_url: Ok(Some(base_url.to_string())),
+        zonos_test_model_ready: true,
+        ..cc_core::runtime::RuntimeConfig::default()
+    }
 }
 
 fn request(text: &str) -> TtsRequest {
@@ -594,20 +597,16 @@ async fn explicit_zonos_synthesis_uses_the_project_preference_without_preset_con
     // preset mode needs no consent acknowledgement
     assert_eq!(configured["consent"], false);
 
-    let _env = lock_env();
-    std::env::set_var("CC_ZONOS_BASE_URL", server.uri());
-    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
-    let result = voice::synthesize(
+    let runtime = runtime_for(&server.uri());
+    let report = voice::synthesize_with_config(
         tmp.path(),
         &id,
         TtsEngineKind::Zonos,
         None,
         &SynthesisOptions::default(),
-    );
-    std::env::remove_var("CC_ZONOS_BASE_URL");
-    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
-    drop(_env);
-    let report = result.unwrap();
+        &runtime,
+    )
+    .unwrap();
     assert_eq!(report.generated, vec![1]);
     assert!(report.fallbacks.is_empty());
 
@@ -782,12 +781,10 @@ fn zonos_preview_uses_the_project_language_sample_sentence() {
     let id = parsed_project(tmp.path(), "Preview page.\\n");
     let dir = project_dir(tmp.path(), &id);
     let mock = start_sync_wav_mock();
-    let _env = lock_env();
-    std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
-    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
+    let runtime = runtime_for(&mock.uri);
 
     // default project preference: ZONOS preset zh -> Chinese sample
-    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let chain = voice::chain_for_project_with(tmp.path(), &id, &runtime).unwrap();
     let result = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
     assert_eq!(result["ok"], true);
     assert_eq!(result["text"], voice::ZONOS_SAMPLE_TEXT_ZH);
@@ -817,7 +814,7 @@ fn zonos_preview_uses_the_project_language_sample_sentence() {
 
     // English project preference -> English sample & Imogen voice
     configure_zonos_project(tmp.path(), &id, ZonosMode::Preset, ZonosLanguage::En);
-    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let chain = voice::chain_for_project_with(tmp.path(), &id, &runtime).unwrap();
     let result = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
     assert_eq!(result["ok"], true);
     assert_eq!(result["text"], voice::ZONOS_SAMPLE_TEXT_EN);
@@ -832,8 +829,6 @@ fn zonos_preview_uses_the_project_language_sample_sentence() {
         reqs[1]["speaker_embedding_id"],
         ZonosVoice::Imogen.default_id()
     );
-    std::env::remove_var("CC_ZONOS_BASE_URL");
-    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
 }
 
 #[test]
@@ -847,22 +842,21 @@ fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
     configure_zonos_project(tmp.path(), &id, ZonosMode::Clone, ZonosLanguage::Zh);
 
     let mock = start_sync_wav_mock();
-    let _env = lock_env();
-    std::env::set_var("CC_ZONOS_BASE_URL", &mock.uri);
-    std::env::set_var(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
+    let runtime = runtime_for(&mock.uri);
 
     // without consent: shared synthesis command and preview both refuse before HTTP
-    let err = voice::synthesize(
+    let err = voice::synthesize_with_config(
         tmp.path(),
         &id,
         TtsEngineKind::Zonos,
         None,
         &SynthesisOptions::default(),
+        &runtime,
     )
     .unwrap_err();
     assert_eq!(err.code(), "invalid_argument", "{err}");
     assert!(err.to_string().contains("声音授权确认"), "{err}");
-    let chain = voice::chain_for_project(tmp.path(), &id).unwrap();
+    let chain = voice::chain_for_project_with(tmp.path(), &id, &runtime).unwrap();
     let err = voice::preview_chain(tmp.path(), &id, &chain).unwrap_err();
     assert_eq!(err.code(), "invalid_argument", "{err}");
     assert!(err.to_string().contains("声音授权确认"), "{err}");
@@ -872,12 +866,13 @@ fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
 
     // after consent: both clone synthesis and preview run the clone request shape
     set_voice_consent(&dir, true.into()).unwrap();
-    let report = voice::synthesize(
+    let report = voice::synthesize_with_config(
         tmp.path(),
         &id,
         TtsEngineKind::Zonos,
         None,
         &SynthesisOptions::default(),
+        &runtime,
     )
     .unwrap();
     assert_eq!(report.generated, vec![1]);
@@ -893,8 +888,6 @@ fn clone_synthesis_and_preview_are_gated_by_voice_consent() {
         assert_eq!(req["speaker_audio_base64"], BASE64.encode(&reference));
         assert!(req.get("speaker_embedding_id").is_none());
     }
-    std::env::remove_var("CC_ZONOS_BASE_URL");
-    std::env::remove_var(cc_core::zonos_model::TEST_MODEL_READY_ENV);
 }
 
 #[test]

@@ -726,8 +726,7 @@ fn person_video_set_copies_only_supported_formats() {
 #[test]
 #[ignore = "runs the real MiMo API; needs a stored key and network"]
 fn real_mimo_full_generate() {
-    std::env::remove_var("CC_CREDENTIALS_FILE"); // the real store, not the test seam
-    match cc_core::credentials::read_api_key() {
+    match cc_core::credentials::read_api_key_in(None) {
         // presence only; the key value is never read, printed or stored anywhere
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -776,7 +775,11 @@ fn real_mimo_full_generate() {
     )
     .unwrap();
 
-    let chain = cc_core::build_fallback_chain(cc_core::TtsEngineKind::Mimo).unwrap();
+    let chain = cc_core::build_fallback_chain_with_config(
+        cc_core::TtsEngineKind::Mimo,
+        &cc_core::runtime::RuntimeConfig::default(),
+    )
+    .unwrap();
     let v = generate_impl(
         tmp.path(),
         &id,

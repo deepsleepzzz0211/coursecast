@@ -5,6 +5,7 @@ use super::Confirmation;
 use crate::cleanup::{clean_artifacts, CLEAN_STAGES};
 use crate::error::{Error, Result};
 use crate::render::{self, Layout, Placement};
+use crate::runtime::RuntimeConfig;
 use crate::state::Stage;
 use crate::timeline;
 use crate::{load_project, ProjectLock};
@@ -115,8 +116,17 @@ pub fn timeline(data_dir: &Path, project_id: &str) -> Result<Value> {
 
 /// Lock-held form for the generate orchestration. Caller must hold the project lock.
 pub fn timeline_locked(data_dir: &Path, project_id: &str) -> Result<Value> {
+    timeline_locked_with(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Lock-held timeline form with an explicit runtime configuration.
+pub fn timeline_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
-    let summary = timeline::run_locked(&mut project, &dir)?;
+    let summary = timeline::run_locked_with(&mut project, &dir, runtime)?;
     Ok(json!({
         "ok": true,
         "project_id": project.project_id,
@@ -147,9 +157,18 @@ pub fn render(data_dir: &Path, project_id: &str) -> Result<Value> {
 /// Ensure the timeline is current, then render. This is the one ordering policy for
 /// CLI, MCP and the app's generate orchestration. Caller must hold the project lock.
 pub fn render_locked(data_dir: &Path, project_id: &str) -> Result<Value> {
+    render_locked_with(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Lock-held render form with an explicit runtime configuration.
+pub fn render_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
-    timeline::run_locked(&mut project, &dir)?;
-    let summary = render::run_locked(&mut project, &dir)?;
+    timeline::run_locked_with(&mut project, &dir, runtime)?;
+    let summary = render::run_locked_with(&mut project, &dir, runtime)?;
     Ok(json!({
         "ok": true,
         "project_id": project.project_id,

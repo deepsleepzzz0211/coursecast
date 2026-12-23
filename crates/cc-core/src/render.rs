@@ -305,6 +305,16 @@ pub struct RenderSummary {
 /// `rendering` (from `matte_done`, `tts_done` when matte was skipped, or `failed` for
 /// a retry), then `done` on success / `failed` on ffmpeg failure.
 pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
+    run_locked_with(project, dir, &crate::runtime::RuntimeConfig::from_env())
+}
+
+/// Like [`run_locked`], spawning the runtime's ffmpeg binary (version probe, encode
+/// and person-video probe).
+pub fn run_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    runtime: &crate::runtime::RuntimeConfig,
+) -> Result<RenderSummary> {
     // 0. a failure BEFORE rendering means the audio track is not trustworthy (e.g. a
     // partially failed TTS re-run). Re-encoding that track and marking the project
     // done would silently ship the old narration; render may only retry its own
@@ -386,7 +396,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
     let (canvas_w, canvas_h) = parse_resolution(&project.resolution)?;
 
     // 7. fingerprint + ffmpeg version (both needed before the skip decision)
-    let version = crate::ffmpeg::version()?;
+    let version = crate::ffmpeg::version_with(runtime)?;
     let fingerprint = render_fingerprint(
         &timeline_fp,
         &layout,
@@ -444,6 +454,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
 
     // 10. ffmpeg argv
     let args = build_args(
+        runtime.ffmpeg_exe.as_path(),
         dir,
         canvas_w,
         canvas_h,
@@ -455,7 +466,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<RenderSummary> {
     )?;
     fs::create_dir_all(dir.join("output"))?;
 
-    if let Err(err) = crate::ffmpeg::run(&args) {
+    if let Err(err) = crate::ffmpeg::run_with(runtime, &args) {
         project.fail(format!("render: {err}"))?;
         save_project(project, dir)?;
         return Err(err);
@@ -565,6 +576,7 @@ fn circle_expr() -> String {
     reason = "ffmpeg argument assembly keeps the positional inputs explicit"
 )]
 fn build_args(
+    ffmpeg_exe: &Path,
     dir: &Path,
     canvas_w: i64,
     canvas_h: i64,
@@ -623,7 +635,7 @@ pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1,fps=30"
     let mut pip_w = pip_width_px(canvas_w, layout.width_pct);
     if let Some(person_rel) = person_rel {
         if matches!(layout.placement, Placement::Free { .. }) {
-            let info = crate::matte::probe_video(&dir.join(person_rel))?;
+            let info = crate::matte::probe_video(ffmpeg_exe, &dir.join(person_rel))?;
             let aspect = info.width as f64 / info.height.max(1) as f64;
             let max_content_h = canvas_h
                 - if pip_source == "card" {

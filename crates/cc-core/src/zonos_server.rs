@@ -259,6 +259,7 @@ impl ServerManager {
         let mut command = Command::new(&exe);
         command
             .args(server_args(runtime, port))
+            .envs(runtime.zonos_child_env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

@@ -4,11 +4,9 @@
 //! with rustc (the real model/server never enters these tests); external HTTP
 //! services are tiny in-process loopback listeners.
 
-use cc_core::zonos_server::{
-    resolve, shutdown, ServerSource, BASE_URL_ENV, EXTERNAL_PORT_ENV, SERVER_ENV, START_TIMEOUT_ENV,
-};
+use cc_core::runtime::RuntimeConfig;
+use cc_core::zonos_server::{resolve_with, shutdown, ServerSource};
 use cc_core::{ZonosConfig, ZonosEngine};
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,50 +17,19 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Serializes tests that mutate process-global environment variables and the
-/// process-global managed server slot.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes tests that drive the process-global managed server slot (spawn/reuse/
+/// shutdown). No process environment is mutated.
+static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_server() -> MutexGuard<'static, ()> {
+    SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Restores every environment variable a test touched, even on panic.
-struct TestEnv {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl TestEnv {
-    fn new() -> Self {
-        TestEnv { saved: Vec::new() }
-    }
-
-    fn set(&mut self, key: &'static str, value: impl AsRef<OsStr>) {
-        self.remember(key);
-        std::env::set_var(key, value.as_ref());
-    }
-
-    fn remove(&mut self, key: &'static str) {
-        self.remember(key);
-        std::env::remove_var(key);
-    }
-
-    fn remember(&mut self, key: &'static str) {
-        if !self.saved.iter().any(|(saved, _)| *saved == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
+fn child_env(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).into(), (*v).into()))
+        .collect()
 }
 
 /// Kills any managed child left behind if an assertion panics.
@@ -111,17 +78,25 @@ fn dead_port() -> u16 {
     port
 }
 
-fn configure_fake(env: &mut TestEnv, model_dir: &Path, log: &Path, mode: &str, timeout_ms: u64) {
-    env.remove(BASE_URL_ENV);
-    env.set(EXTERNAL_PORT_ENV, dead_port().to_string());
-    env.set(SERVER_ENV, fake_server_exe());
-    env.set(cc_core::zonos_model::ZONOS_MODEL_DIR_ENV, model_dir);
-    env.set(cc_core::zonos_model::TEST_MODEL_READY_ENV, "1");
-    env.set(START_TIMEOUT_ENV, timeout_ms.to_string());
-    env.set("CC_FAKE_ZONOS_LOG", log);
-    env.set("CC_FAKE_ZONOS_MODE", mode);
-    env.remove("CC_FAKE_ZONOS_DELAY_MS");
-    env.remove("CC_FAKE_ZONOS_BUSY_PORT");
+/// Runtime configuration for a managed fake server: model cache ready seam, dead
+/// external port, fake executable and child-only env (log path + mode).
+fn fake_runtime(model_dir: &Path, log: &Path, mode: &str, timeout_ms: u64) -> RuntimeConfig {
+    let log = log.to_string_lossy().into_owned();
+    RuntimeConfig {
+        zonos_base_url: Ok(None),
+        zonos_external_port: dead_port(),
+        zonos_server_override: Some(fake_server_exe().clone()),
+        zonos_model_dir: model_dir.to_path_buf(),
+        zonos_test_model_ready: true,
+        zonos_start_timeout: Duration::from_millis(timeout_ms),
+        zonos_child_env: child_env(&[("CC_FAKE_ZONOS_LOG", &log), ("CC_FAKE_ZONOS_MODE", mode)]),
+        ..RuntimeConfig::default()
+    }
+}
+
+fn with_child_env(mut runtime: RuntimeConfig, pairs: &[(&str, &str)]) -> RuntimeConfig {
+    runtime.zonos_child_env = child_env(pairs);
+    runtime
 }
 
 #[derive(Debug, Clone)]
@@ -263,18 +238,21 @@ fn wait_until_dead(pid: u32, timeout: Duration) {
 
 #[test]
 fn explicit_base_url_wins_without_probing_or_spawning() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
     let health = HealthServer::start(200, "{\"status\":\"ok\"}");
     let log = tmp.path().join("spawn.log");
-    env.set(BASE_URL_ENV, format!("{}/", health.base_url()));
-    env.set(EXTERNAL_PORT_ENV, health.port.to_string());
-    env.set(SERVER_ENV, fake_server_exe());
-    env.set("CC_FAKE_ZONOS_LOG", &log);
+    let log_arg = log.to_string_lossy().into_owned();
+    let runtime = RuntimeConfig {
+        zonos_base_url: Ok(Some(health.base_url())),
+        zonos_external_port: health.port,
+        zonos_server_override: Some(fake_server_exe().clone()),
+        zonos_child_env: child_env(&[("CC_FAKE_ZONOS_LOG", &log_arg)]),
+        ..RuntimeConfig::default()
+    };
 
-    let resolved = resolve().unwrap();
+    let resolved = resolve_with(&runtime).unwrap();
     assert_eq!(resolved.source, ServerSource::Explicit);
     assert_eq!(resolved.base_url, health.base_url());
     assert_eq!(
@@ -290,19 +268,21 @@ fn explicit_base_url_wins_without_probing_or_spawning() {
 
 #[test]
 fn healthy_external_service_is_reused_and_never_killed() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let health = HealthServer::start(200, "{\"status\":\"ok\"}");
-    env.remove(BASE_URL_ENV);
-    env.set(EXTERNAL_PORT_ENV, health.port.to_string());
-    // A bogus packaged server proves reuse happens before any launch attempt.
-    env.set(SERVER_ENV, "Z:/definitely/not/zonos3-server.exe");
+    let runtime = RuntimeConfig {
+        zonos_base_url: Ok(None),
+        zonos_external_port: health.port,
+        // A bogus packaged server proves reuse happens before any launch attempt.
+        zonos_server_override: Some("Z:/definitely/not/zonos3-server.exe".into()),
+        ..RuntimeConfig::default()
+    };
 
-    let first = resolve().unwrap();
+    let first = resolve_with(&runtime).unwrap();
     assert_eq!(first.source, ServerSource::ReusedExternal);
     assert_eq!(first.base_url, health.base_url());
-    let second = resolve().unwrap();
+    let second = resolve_with(&runtime).unwrap();
     assert_eq!(
         second, first,
         "repeated resolution keeps reusing the service"
@@ -322,18 +302,17 @@ fn healthy_external_service_is_reused_and_never_killed() {
 
 #[test]
 fn managed_server_is_spawned_with_model_paths_and_reused_until_shutdown() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model cache");
     let log = tmp.path().join("spawn.log");
     // An unhealthy external listener must not be reused.
     let unhealthy = HealthServer::start(503, "{\"status\":\"unhealthy\"}");
-    configure_fake(&mut env, &model_dir, &log, "ok", 5_000);
-    env.set(EXTERNAL_PORT_ENV, unhealthy.port.to_string());
+    let mut runtime = fake_runtime(&model_dir, &log, "ok", 5_000);
+    runtime.zonos_external_port = unhealthy.port;
 
-    let resolved = resolve().unwrap();
+    let resolved = resolve_with(&runtime).unwrap();
     assert_eq!(resolved.source, ServerSource::Managed);
     let port: u16 = resolved
         .base_url
@@ -374,9 +353,9 @@ fn managed_server_is_spawned_with_model_paths_and_reused_until_shutdown() {
     assert!(process_alive(record.pid));
 
     // A second resolution and a fresh engine share the same single child.
-    let again = resolve().unwrap();
+    let again = resolve_with(&runtime).unwrap();
     assert_eq!(again, resolved);
-    let _engine = ZonosEngine::from_env(ZonosConfig::default()).unwrap();
+    let _engine = ZonosEngine::from_runtime(ZonosConfig::default(), &runtime).unwrap();
     assert_eq!(
         spawn_records(&log).len(),
         1,
@@ -390,16 +369,18 @@ fn managed_server_is_spawned_with_model_paths_and_reused_until_shutdown() {
 
 #[test]
 fn missing_server_executable_is_a_structured_error() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
-    env.remove(BASE_URL_ENV);
-    env.set(EXTERNAL_PORT_ENV, dead_port().to_string());
-    env.set(SERVER_ENV, tmp.path().join("missing-zonos3-server.exe"));
-    env.set(START_TIMEOUT_ENV, "1000");
+    let runtime = RuntimeConfig {
+        zonos_base_url: Ok(None),
+        zonos_external_port: dead_port(),
+        zonos_server_override: Some(tmp.path().join("missing-zonos3-server.exe")),
+        zonos_start_timeout: Duration::from_millis(1_000),
+        ..RuntimeConfig::default()
+    };
 
-    let err = resolve().unwrap_err();
+    let err = resolve_with(&runtime).unwrap_err();
     assert_eq!(err.code(), "engine_error");
     let message = err.to_string();
     assert!(message.contains("CC_ZONOS_SERVER"), "{message}");
@@ -408,18 +389,24 @@ fn missing_server_executable_is_a_structured_error() {
 
 #[test]
 fn port_bind_failure_is_structured_reaped_and_retryable() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model");
     let log = tmp.path().join("spawn.log");
-    configure_fake(&mut env, &model_dir, &log, "bindfail", 2_000);
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let busy_port = busy.local_addr().unwrap().port();
-    env.set("CC_FAKE_ZONOS_BUSY_PORT", busy_port.to_string());
+    let busy_port = busy.local_addr().unwrap().port().to_string();
+    let log_arg = log.to_string_lossy().into_owned();
+    let failing = with_child_env(
+        fake_runtime(&model_dir, &log, "bindfail", 2_000),
+        &[
+            ("CC_FAKE_ZONOS_LOG", &log_arg),
+            ("CC_FAKE_ZONOS_MODE", "bindfail"),
+            ("CC_FAKE_ZONOS_BUSY_PORT", &busy_port),
+        ],
+    );
 
-    let err = resolve().unwrap_err();
+    let err = resolve_with(&failing).unwrap_err();
     assert_eq!(err.code(), "engine_error");
     let message = err.to_string();
     assert!(message.contains("启动失败"), "{message}");
@@ -430,9 +417,8 @@ fn port_bind_failure_is_structured_reaped_and_retryable() {
     wait_until_dead(failed[0].pid, Duration::from_secs(2));
 
     // The failed startup left no managed slot behind: a later attempt can succeed.
-    env.set("CC_FAKE_ZONOS_MODE", "ok");
-    env.remove("CC_FAKE_ZONOS_BUSY_PORT");
-    let resolved = resolve().unwrap();
+    let ok = fake_runtime(&model_dir, &log, "ok", 2_000);
+    let resolved = resolve_with(&ok).unwrap();
     assert_eq!(resolved.source, ServerSource::Managed);
     let records = spawn_records(&log);
     assert_eq!(records.len(), 2, "{records:?}");
@@ -444,15 +430,14 @@ fn port_bind_failure_is_structured_reaped_and_retryable() {
 
 #[test]
 fn health_timeout_kills_the_spawned_child_and_retry_succeeds() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model");
     let log = tmp.path().join("spawn.log");
-    configure_fake(&mut env, &model_dir, &log, "nohealth", 300);
+    let timing_out = fake_runtime(&model_dir, &log, "nohealth", 300);
 
-    let err = resolve().unwrap_err();
+    let err = resolve_with(&timing_out).unwrap_err();
     assert_eq!(err.code(), "engine_error");
     let message = err.to_string();
     assert!(message.contains("健康检查超时"), "{message}");
@@ -460,8 +445,8 @@ fn health_timeout_kills_the_spawned_child_and_retry_succeeds() {
     assert_eq!(failed.len(), 1, "{failed:?}");
     wait_until_dead(failed[0].pid, Duration::from_secs(2));
 
-    env.set("CC_FAKE_ZONOS_MODE", "ok");
-    let resolved = resolve().unwrap();
+    let ok = fake_runtime(&model_dir, &log, "ok", 300);
+    let resolved = resolve_with(&ok).unwrap();
     assert_eq!(resolved.source, ServerSource::Managed);
     let records = spawn_records(&log);
     assert_eq!(records.len(), 2, "{records:?}");
@@ -473,23 +458,30 @@ fn health_timeout_kills_the_spawned_child_and_retry_succeeds() {
 
 #[test]
 fn concurrent_resolution_starts_a_single_child_with_no_orphans() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
+    let _lock = lock_server();
     let _reap = ReapOnDrop;
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model");
     let log = tmp.path().join("spawn.log");
-    configure_fake(&mut env, &model_dir, &log, "ok", 5_000);
-    env.set("CC_FAKE_ZONOS_DELAY_MS", "150");
+    let log_arg = log.to_string_lossy().into_owned();
+    let runtime = with_child_env(
+        fake_runtime(&model_dir, &log, "ok", 5_000),
+        &[
+            ("CC_FAKE_ZONOS_LOG", &log_arg),
+            ("CC_FAKE_ZONOS_MODE", "ok"),
+            ("CC_FAKE_ZONOS_DELAY_MS", "150"),
+        ],
+    );
 
     let threads = 8;
     let barrier = Arc::new(Barrier::new(threads));
     let mut handles = Vec::new();
     for _ in 0..threads {
         let barrier = Arc::clone(&barrier);
+        let runtime = runtime.clone();
         handles.push(thread::spawn(move || {
             barrier.wait();
-            resolve()
+            resolve_with(&runtime)
         }));
     }
     let results: Vec<_> = handles

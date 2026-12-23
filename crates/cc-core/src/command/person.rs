@@ -4,6 +4,7 @@
 use crate::command::progress::{emit, ProgressSink};
 use crate::error::{Error, Result};
 use crate::matte::{self, MatteEngine, MatteReport};
+use crate::runtime::RuntimeConfig;
 use crate::{load_project, ProjectLock};
 use serde_json::{json, Value};
 use std::fs;
@@ -75,9 +76,28 @@ pub fn matte(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
+    matte_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`matte`], spawning ffmpeg from an explicit runtime configuration.
+pub fn matte_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
-    matte_locked(data_dir, project_id, engine, model_path, sink)
+    matte_locked_with(data_dir, project_id, engine, model_path, sink, runtime)
 }
 
 /// Lock-held form used by the generate orchestration. Caller must hold the lock.
@@ -88,9 +108,28 @@ pub fn matte_locked(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
+    matte_locked_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Lock-held matte form with an explicit runtime configuration.
+pub fn matte_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
     emit(sink, project_id, "matte", "start", None, None, None);
-    match matte::run_matte_locked(&mut project, &dir, engine, model_path) {
+    match matte::run_matte_locked_with(&mut project, &dir, engine, model_path, runtime) {
         Ok(report) => {
             let state = if report.skipped { "skipped" } else { "done" };
             emit(
@@ -128,9 +167,28 @@ pub fn matte_preview(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
+    matte_preview_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`matte_preview`], spawning ffmpeg from an explicit runtime configuration.
+pub fn matte_preview_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
-    matte_preview_locked(data_dir, project_id, engine, model_path, sink)
+    matte_preview_locked_with(data_dir, project_id, engine, model_path, sink, runtime)
 }
 
 /// Lock-held preview form. Caller must hold the project lock.
@@ -141,9 +199,28 @@ pub fn matte_preview_locked(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
+    matte_preview_locked_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Lock-held preview form with an explicit runtime configuration.
+pub fn matte_preview_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
     emit(sink, project_id, "matte", "start", None, None, None);
-    match matte::run_matte_preview_locked(&mut project, &dir, engine, model_path) {
+    match matte::run_matte_preview_locked_with(&mut project, &dir, engine, model_path, runtime) {
         Ok(report) => {
             let state = if report.skipped { "skipped" } else { "done" };
             emit(

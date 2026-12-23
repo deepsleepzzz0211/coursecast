@@ -14,7 +14,7 @@ use crate::tts::{
     synthesize_pages_locked, FallbackChain, SynthesisOptions, SynthesisReport, TtsEngine,
     TtsEngineKind, TtsRequest,
 };
-use crate::voice::configure_reference_audio;
+use crate::voice::configure_reference_audio_with;
 use crate::zonos::{ZonosLanguage, ZonosMode, ZonosVoice};
 use crate::{load_project, ProjectLock};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -290,10 +290,11 @@ pub fn configure_with_config(
         }
     }
     if let Some(a) = audio_path {
-        audio_info = Some(configure_reference_audio(
+        audio_info = Some(configure_reference_audio_with(
             data_dir,
             project_id,
             &resolve_audio_path(&dir, Path::new(a)),
+            runtime,
         )?);
     }
     let mut api_key_stored = false;

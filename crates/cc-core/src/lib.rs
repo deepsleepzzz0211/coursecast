@@ -28,15 +28,6 @@ pub mod zonos;
 pub mod zonos_model;
 pub mod zonos_server;
 
-#[cfg(test)]
-static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Serializes unit tests that mutate process-global environment variables.
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 pub use cleanup::{clean_artifacts, CleanReport, CLEAN_STAGES};
 pub use consent::{
     require_voice_clone_consent, set_voice_consent, voice_consent_granted, ConsentDecision,
@@ -46,8 +37,8 @@ pub use edge::{EdgeEngine, EdgeVoice};
 pub use error::{Error, Result};
 pub use lock::ProjectLock;
 pub use matte::{
-    fingerprint as matte_fingerprint, run_matte_locked, FakeMatteEngine, MatteEngine, RvmEngine,
-    DEFAULT_MODEL_REL,
+    fingerprint as matte_fingerprint, run_matte_locked, run_matte_locked_with,
+    run_matte_preview_locked_with, FakeMatteEngine, MatteEngine, RvmEngine, DEFAULT_MODEL_REL,
 };
 pub use mimo::MimoEngine;
 pub use project::{
@@ -57,13 +48,16 @@ pub use project::{
 pub use project::{TtsPreference, VoiceEngine};
 pub use sapi::SapiEngine;
 pub use slide::{
-    run_slide_render, run_slide_render_locked, SlideRenderOutcome, SLIDES_DIR, TARGET_WIDTH,
+    run_slide_render, run_slide_render_locked, run_slide_render_locked_with, run_slide_render_with,
+    SlideRenderOutcome, SLIDES_DIR, TARGET_WIDTH,
 };
 pub use state::{is_legal_edge, FailedInfo, Stage, EDGES};
 pub use status::{compute_status, InputStatus, StatusReport};
 pub use tts::{
-    build_fallback_chain, build_fallback_chain_with_voice, build_fallback_chain_with_zonos,
-    synthesize_pages, synthesize_pages_locked, FakeTtsEngine, FallbackChain, PageArtifact,
-    PageFailure, SynthesisOptions, SynthesisReport, TtsEngine, TtsEngineKind, TtsRequest,
+    build_fallback_chain, build_fallback_chain_with_config, build_fallback_chain_with_voice,
+    build_fallback_chain_with_voice_config, build_fallback_chain_with_zonos,
+    build_fallback_chain_with_zonos_config, synthesize_pages, synthesize_pages_locked,
+    FakeTtsEngine, FallbackChain, PageArtifact, PageFailure, SynthesisOptions, SynthesisReport,
+    TtsEngine, TtsEngineKind, TtsRequest,
 };
 pub use zonos::{ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice};

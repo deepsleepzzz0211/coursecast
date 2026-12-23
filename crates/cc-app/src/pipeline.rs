@@ -9,6 +9,7 @@
 //! so fingerprints stay identical to the unwrapped CLI runs (幂等跨壳一致).
 
 use cc_core::error::Result;
+use cc_core::runtime::RuntimeConfig;
 use cc_core::tts::TtsEngine;
 use cc_core::{FallbackChain, MatteEngine};
 use serde_json::Value;
@@ -34,19 +35,58 @@ pub fn voice_configure_impl(
     audio_path: Option<&str>,
     preference: cc_core::command::voice::PreferencePatch,
 ) -> Result<Value> {
-    cc_core::command::voice::configure(data_dir, project_id, api_key, audio_path, None, preference)
+    voice_configure_impl_with(
+        &RuntimeConfig::from_env(),
+        data_dir,
+        project_id,
+        api_key,
+        audio_path,
+        preference,
+    )
+}
+
+/// Like [`voice_configure_impl`], with an explicit runtime configuration (credential
+/// seam, ffmpeg binary).
+pub fn voice_configure_impl_with(
+    runtime: &RuntimeConfig,
+    data_dir: &Path,
+    project_id: &str,
+    api_key: Option<&str>,
+    audio_path: Option<&str>,
+    preference: cc_core::command::voice::PreferencePatch,
+) -> Result<Value> {
+    cc_core::command::voice::configure_with_config(
+        data_dir, project_id, api_key, audio_path, None, preference, runtime,
+    )
 }
 
 /// Play a ZONOS preset voice's original reference clip (reads the local model cache
 /// file only; never starts the server or runs synthesis).
 pub fn voice_reference_sample_impl(voice: cc_core::ZonosVoice) -> Result<Value> {
-    cc_core::command::voice::reference_sample(voice)
+    voice_reference_sample_impl_with(&RuntimeConfig::from_env(), voice)
+}
+
+/// Like [`voice_reference_sample_impl`], reading the model cache of an explicit runtime.
+pub fn voice_reference_sample_impl_with(
+    runtime: &RuntimeConfig,
+    voice: cc_core::ZonosVoice,
+) -> Result<Value> {
+    cc_core::command::voice::reference_sample_with_config(voice, runtime)
 }
 
 /// Step 4 read side. `has_key` is presence only — the key itself never crosses this
 /// boundary (spec 权限边界).
 pub fn voice_status_impl(data_dir: &Path, project_id: &str) -> Result<Value> {
-    cc_core::command::voice::status(data_dir, project_id)
+    voice_status_impl_with(&RuntimeConfig::from_env(), data_dir, project_id)
+}
+
+/// Like [`voice_status_impl`], with an explicit runtime configuration.
+pub fn voice_status_impl_with(
+    runtime: &RuntimeConfig,
+    data_dir: &Path,
+    project_id: &str,
+) -> Result<Value> {
+    cc_core::command::voice::status_with_config(data_dir, project_id, runtime)
 }
 
 /// 试听克隆效果 (PRD §4.2 Step3) through the shared preview command.
@@ -82,7 +122,12 @@ pub fn voice_consent_get_impl(data_dir: &Path, project_id: &str) -> Result<Value
 
 /// Step 4: read-only status of the ZONOS model cache (shared command layer).
 pub fn zonos_model_status_impl() -> Result<Value> {
-    cc_core::command::zonos_model::status()
+    zonos_model_status_impl_with(&RuntimeConfig::from_env())
+}
+
+/// Like [`zonos_model_status_impl`], with an explicit runtime configuration.
+pub fn zonos_model_status_impl_with(runtime: &RuntimeConfig) -> Result<Value> {
+    cc_core::command::zonos_model::status_with(runtime)
 }
 
 /// Step 4: explicit ZONOS model download/verify (shared command layer). Progress
@@ -90,7 +135,15 @@ pub fn zonos_model_status_impl() -> Result<Value> {
 pub fn zonos_model_prepare_impl(
     progress: &cc_core::zonos_model::ModelProgressSink,
 ) -> Result<Value> {
-    cc_core::command::zonos_model::prepare(Some(progress))
+    zonos_model_prepare_impl_with(&RuntimeConfig::from_env(), progress)
+}
+
+/// Like [`zonos_model_prepare_impl`], with an explicit runtime configuration.
+pub fn zonos_model_prepare_impl_with(
+    runtime: &RuntimeConfig,
+    progress: &cc_core::zonos_model::ModelProgressSink,
+) -> Result<Value> {
+    cc_core::command::zonos_model::prepare_with(runtime, Some(progress))
 }
 
 // ---------------------------------------------------------------------------

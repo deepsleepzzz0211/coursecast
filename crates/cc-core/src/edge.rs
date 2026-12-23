@@ -27,6 +27,7 @@
 //! synthesize call builds its own single-thread tokio runtime and blocks on it.
 
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
 use crate::{ffmpeg, wav};
 use futures_util::{SinkExt, StreamExt};
@@ -146,6 +147,8 @@ pub struct EdgeEngine {
     endpoint: String,
     connect_timeout: Duration,
     total_timeout: Duration,
+    /// Runtime paths (temp dir + ffmpeg binary) used by the mp3 → wav ingest step.
+    runtime: RuntimeConfig,
     /// Seconds added to the local clock after a 403 with a server `Date` (edge-tts
     /// DRM clock-skew correction). Shared across pages of one engine instance.
     skew_seconds: Arc<AtomicI64>,
@@ -159,6 +162,7 @@ impl EdgeEngine {
             endpoint: DEFAULT_WSS_URL.to_string(),
             connect_timeout: CONNECT_TIMEOUT,
             total_timeout: TOTAL_TIMEOUT,
+            runtime: RuntimeConfig::default(),
             skew_seconds: Arc::new(AtomicI64::new(0)),
         }
     }
@@ -191,17 +195,23 @@ impl EdgeEngine {
     /// Construction never touches the network, so this level is always available to
     /// the fallback chain.
     pub fn from_env() -> Result<Self> {
-        Self::from_runtime(&crate::runtime::RuntimeConfig::from_env())
+        Self::from_runtime(&RuntimeConfig::from_env())
     }
 
     /// Registry constructor from an explicit runtime configuration.
-    pub fn from_runtime(runtime: &crate::runtime::RuntimeConfig) -> Result<Self> {
+    pub fn from_runtime(runtime: &RuntimeConfig) -> Result<Self> {
         let voice = runtime.edge_voice()?;
         let engine = match runtime.edge_endpoint()? {
             Some(endpoint) => EdgeEngine::with_voice(voice).with_endpoint(endpoint),
             None => EdgeEngine::with_voice(voice),
         };
-        Ok(engine)
+        Ok(engine.with_runtime(runtime))
+    }
+
+    /// Replace the runtime paths (temp dir + ffmpeg binary) of this engine.
+    pub fn with_runtime(mut self, runtime: &RuntimeConfig) -> Self {
+        self.runtime = runtime.clone();
+        self
     }
 
     /// The upgrade URL: the endpoint plus the auth params of the reference protocol
@@ -389,12 +399,12 @@ impl EdgeEngine {
     /// removed on every path).
     fn mp3_to_pipeline_wav(&self, mp3: &[u8]) -> Result<Vec<u8>> {
         let id = uuid::Uuid::new_v4().simple();
-        let src = std::env::temp_dir().join(format!("cc-edge-{id}.mp3"));
-        let dest = std::env::temp_dir().join(format!("cc-edge-{id}.wav"));
+        let src = self.runtime.temp_dir.join(format!("cc-edge-{id}.mp3"));
+        let dest = self.runtime.temp_dir.join(format!("cc-edge-{id}.wav"));
         let result = (|| {
             std::fs::write(&src, mp3)
                 .map_err(|e| failure(format!("cannot write temp mp3: {e}")))?;
-            ffmpeg::normalize_to_tts_wav(&src, &dest)?;
+            ffmpeg::normalize_to_tts_wav_with(&self.runtime, &src, &dest)?;
             let bytes = std::fs::read(&dest)
                 .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
             let info = wav::parse_wav(&bytes)?;

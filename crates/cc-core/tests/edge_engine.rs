@@ -36,24 +36,33 @@ fn default_voice_is_xiaoxiao_and_the_voice_lands_in_the_engine_model() {
 }
 
 #[test]
-fn cc_edge_voice_env_selects_the_registry_voice() {
-    // registry path (`build_fallback_chain` constructs via from_env): the env var is the
-    // user-facing configuration point, mirroring CC_MIMO_BASE_URL's role for mimo
-    std::env::remove_var("CC_EDGE_VOICE");
+fn runtime_edge_voice_selects_the_registry_voice() {
+    // registry path (`build_fallback_chain` constructs via from_runtime): the runtime's
+    // edge_voice is the user-facing configuration point, mirroring CC_MIMO_BASE_URL.
+    use cc_core::runtime::RuntimeConfig;
     assert_eq!(
-        EdgeEngine::from_env().unwrap().model(),
+        EdgeEngine::from_runtime(&RuntimeConfig::default())
+            .unwrap()
+            .model(),
         "zh-CN-XiaoxiaoNeural"
     );
 
-    std::env::set_var("CC_EDGE_VOICE", "Yunxi");
-    assert_eq!(EdgeEngine::from_env().unwrap().model(), "zh-CN-YunxiNeural");
+    let yunxi = RuntimeConfig {
+        edge_voice: Ok(EdgeVoice::Yunxi),
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(
+        EdgeEngine::from_runtime(&yunxi).unwrap().model(),
+        "zh-CN-YunxiNeural"
+    );
 
-    std::env::set_var("CC_EDGE_VOICE", "garbage");
-    let err = EdgeEngine::from_env().unwrap_err();
+    let garbage = RuntimeConfig {
+        edge_voice: Err("invalid edge voice `garbage`: expected `xiaoxiao` or `yunxi`".to_string()),
+        ..RuntimeConfig::default()
+    };
+    let err = EdgeEngine::from_runtime(&garbage).unwrap_err();
     assert_eq!(err.code(), "invalid_argument");
     assert!(err.to_string().contains("garbage"), "{err}");
-
-    std::env::remove_var("CC_EDGE_VOICE");
 }
 
 // ---------------------------------------------------------------------------
@@ -408,9 +417,10 @@ fn turn_end_without_audio_is_a_structured_failure_not_empty_success() {
 }
 
 #[test]
-fn cc_edge_endpoint_env_overrides_the_service_url() {
+fn runtime_edge_endpoint_overrides_the_service_url() {
     // CC_MIMO_BASE_URL's counterpart: tests (and users behind a proxy) redirect the
     // whole service URL; the auth params are appended to whatever is configured
+    use cc_core::runtime::RuntimeConfig;
     let tmp = tempfile::tempdir().unwrap();
     let mp3 = tiny_mp3(tmp.path());
     let mock = spawn_mock(
@@ -420,12 +430,12 @@ fn cc_edge_endpoint_env_overrides_the_service_url() {
             service_text("X-RequestId:0102030405060708090a0b0c0d0e0f10\r\nPath:turn.end\r\n\r\n"),
         ],
     );
-    std::env::set_var(
-        "CC_EDGE_ENDPOINT",
-        format!("ws://127.0.0.1:{}/edge/v1", mock.port),
-    );
+    let runtime = RuntimeConfig {
+        edge_endpoint: Ok(Some(format!("ws://127.0.0.1:{}/edge/v1", mock.port))),
+        ..RuntimeConfig::default()
+    };
 
-    let engine = EdgeEngine::from_env().unwrap();
+    let engine = EdgeEngine::from_runtime(&runtime).unwrap();
     let bytes = engine.synthesize(&request("环境端点覆盖")).unwrap();
     let info = wav::parse_wav(&bytes).unwrap();
     assert_eq!(
@@ -438,10 +448,9 @@ fn cc_edge_endpoint_env_overrides_the_service_url() {
         cap.uri.starts_with(
             "/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4&ConnectionId="
         ),
-        "the env URL was used as-is with the auth params appended: {}",
+        "the configured URL was used as-is with the auth params appended: {}",
         cap.uri
     );
-    std::env::remove_var("CC_EDGE_ENDPOINT");
 }
 
 #[test]

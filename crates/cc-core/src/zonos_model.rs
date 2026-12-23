@@ -381,16 +381,6 @@ pub fn default_model_dir() -> PathBuf {
         .join(ZONOS_MODEL_CACHE_NAME)
 }
 
-/// Effective model cache directory for this process.
-pub fn model_dir() -> PathBuf {
-    crate::runtime::RuntimeConfig::from_env().zonos_model_dir
-}
-
-/// Effective mirror base URL: the fixed hf-mirror URL, or the test seam override.
-pub fn mirror_base() -> String {
-    crate::runtime::RuntimeConfig::from_env().zonos_mirror_base
-}
-
 /// Read-only status of the fixed manifest in `model_dir`.
 pub fn inspect(model_dir: &Path) -> ModelStatus {
     inspect_files(model_dir, MODEL_FILES)
@@ -420,7 +410,11 @@ pub fn ensure_ready_in(runtime: &crate::runtime::RuntimeConfig) -> Result<()> {
 
 /// Explicitly download/verify all missing or corrupt manifest files into `model_dir`.
 pub fn prepare(model_dir: &Path, progress: Option<&ModelProgressSink>) -> Result<PrepareReport> {
-    prepare_in(&crate::runtime::RuntimeConfig::from_env(), model_dir, progress)
+    prepare_in(
+        &crate::runtime::RuntimeConfig::from_env(),
+        model_dir,
+        progress,
+    )
 }
 
 /// Explicitly prepare the cache with an explicit runtime configuration (mirror URL).
@@ -894,23 +888,13 @@ mod tests {
     }
 
     #[test]
-    fn default_mirror_is_hf_mirror_and_model_dir_env_overrides() {
-        let _guard = crate::test_env_lock();
-        let original_mirror = std::env::var_os(ZONOS_MIRROR_BASE_ENV);
-        std::env::remove_var(ZONOS_MIRROR_BASE_ENV);
-        assert_eq!(mirror_base(), ZONOS_MIRROR_BASE_URL);
-        let original_dir = std::env::var_os(ZONOS_MODEL_DIR_ENV);
-        let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var(ZONOS_MODEL_DIR_ENV, tmp.path());
-        assert_eq!(model_dir(), tmp.path());
-        match original_dir {
-            Some(value) => std::env::set_var(ZONOS_MODEL_DIR_ENV, value),
-            None => std::env::remove_var(ZONOS_MODEL_DIR_ENV),
-        }
-        match original_mirror {
-            Some(value) => std::env::set_var(ZONOS_MIRROR_BASE_ENV, value),
-            None => std::env::remove_var(ZONOS_MIRROR_BASE_ENV),
-        }
+    fn default_config_uses_hf_mirror_and_the_user_cache_dir() {
+        // Override precedence (CC_ZONOS_MODEL_DIR / CC_ZONOS_MIRROR_BASE_URL) lives in
+        // the runtime resolver tests; the default config carries the shipped mirror and
+        // the per-user cache directory.
+        let config = crate::runtime::RuntimeConfig::default();
+        assert_eq!(config.zonos_mirror_base, ZONOS_MIRROR_BASE_URL);
+        assert_eq!(config.zonos_model_dir, default_model_dir());
     }
 
     #[tokio::test]

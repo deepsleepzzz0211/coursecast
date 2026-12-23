@@ -4,7 +4,16 @@
 //! special-cases engine names. The credential file seam keeps the real OS credential
 //! store out of the tests.
 
+use cc_core::runtime::RuntimeConfig;
 use std::path::PathBuf;
+
+/// Runtime configuration whose credential seam points at `content` (None = no key).
+fn runtime_with_key_file(path: PathBuf) -> RuntimeConfig {
+    RuntimeConfig {
+        credentials_file: Some(path),
+        ..RuntimeConfig::default()
+    }
+}
 
 /// Point the credential seam at `content` (None = no key stored).
 fn set_key_seam(tmp: &std::path::Path, content: Option<&str>) -> PathBuf {
@@ -25,8 +34,9 @@ fn chain_resolution_follows_the_stored_key() {
     // no key anywhere: mimo cannot even be constructed, the chain starts at the next
     // available level, edge-tts (ticket 07) — which needs no credentials — then SAPI
     // (acceptance: 无 Key 时 engine=mimo 请求自动降级)
-    std::env::set_var("CC_CREDENTIALS_FILE", set_key_seam(tmp.path(), None));
-    let chain = cc_core::build_fallback_chain(cc_core::TtsEngineKind::Mimo).unwrap();
+    let no_key = runtime_with_key_file(set_key_seam(tmp.path(), None));
+    let chain =
+        cc_core::build_fallback_chain_with_config(cc_core::TtsEngineKind::Mimo, &no_key).unwrap();
     let names: Vec<&str> = chain.engines.iter().map(|e| e.name()).collect();
     assert_eq!(
         names,
@@ -43,16 +53,12 @@ fn chain_resolution_follows_the_stored_key() {
     );
 
     // a stored key: the full three-level chain mimo → edge → sapi, no degradation
-    std::env::set_var(
-        "CC_CREDENTIALS_FILE",
-        set_key_seam(tmp.path(), Some("sk-test-key")),
-    );
-    let chain = cc_core::build_fallback_chain(cc_core::TtsEngineKind::Mimo).unwrap();
+    let with_key = runtime_with_key_file(set_key_seam(tmp.path(), Some("sk-test-key")));
+    let chain =
+        cc_core::build_fallback_chain_with_config(cc_core::TtsEngineKind::Mimo, &with_key).unwrap();
     let names: Vec<&str> = chain.engines.iter().map(|e| e.name()).collect();
     assert_eq!(names, vec!["mimo", "edge", "sapi"]);
     assert!(chain.events.is_empty(), "{:?}", chain.events);
-
-    std::env::remove_var("CC_CREDENTIALS_FILE");
 }
 
 #[test]

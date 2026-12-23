@@ -2,23 +2,21 @@
 //! `Command::new("ffmpeg").args(...)` never goes through a shell.
 
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use std::path::Path;
 use std::process::Command;
-
-/// The ffmpeg binary to spawn: `CC_FFMPEG` (absolute path) overrides the PATH
-/// lookup — packaged builds pin their bundled minimal build this way, dev
-/// checkouts keep plain `ffmpeg` (same pattern as CC_RVM_MODEL / CC_PDFIUM_DLL).
-pub(crate) fn ffmpeg_exe() -> std::ffi::OsString {
-    std::env::var_os("CC_FFMPEG")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ffmpeg".into())
-}
 
 /// Transcode any audio file into the pipeline wav format: 24kHz / mono / pcm_s16le
 /// (spec "TTS 主引擎" — 与输出采样率一致，音轨拼接无需重采样). Shared by the
 /// reference-audio ingest (ticket 05) and the SAPI output normalization (ticket 06).
 /// Argument array only, never a shell string (spec 权限边界).
 pub fn normalize_to_tts_wav(src: &Path, dest: &Path) -> Result<()> {
+    normalize_to_tts_wav_with(&RuntimeConfig::from_env(), src, dest)
+}
+
+/// Like [`normalize_to_tts_wav`], spawning the ffmpeg binary from an explicit runtime
+/// configuration.
+pub fn normalize_to_tts_wav_with(runtime: &RuntimeConfig, src: &Path, dest: &Path) -> Result<()> {
     let args: Vec<String> = [
         "-y",
         "-i",
@@ -37,7 +35,7 @@ pub fn normalize_to_tts_wav(src: &Path, dest: &Path) -> Result<()> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    run(&args)
+    run_with(runtime, &args)
 }
 
 /// Page loudness normalization for synthesized speech: one dynamic EBU R128 pass
@@ -53,43 +51,59 @@ pub const LOUDNESS_TRUE_PEAK_DB: f64 = -1.5;
 pub const LOUDNESS_RANGE_LU: f64 = 3.0;
 
 pub fn normalize_loudness_tts_wav(src: &Path, dest: &Path) -> Result<()> {
-    let tmp =
-        std::env::temp_dir().join(format!("cc-loudness-{}.wav", uuid::Uuid::new_v4().simple()));
+    normalize_loudness_tts_wav_with(&RuntimeConfig::from_env(), src, dest)
+}
+
+/// Like [`normalize_loudness_tts_wav`], using the runtime's temp dir and ffmpeg binary.
+pub fn normalize_loudness_tts_wav_with(
+    runtime: &RuntimeConfig,
+    src: &Path,
+    dest: &Path,
+) -> Result<()> {
+    let tmp = runtime
+        .temp_dir
+        .join(format!("cc-loudness-{}.wav", uuid::Uuid::new_v4().simple()));
     let result = (|| {
         // 1. dynamic pass: flattens within-page drift and lifts quiet pages
         let dynamic_filter = format!(
             "loudnorm=I={LOUDNESS_TARGET_LUFS}:TP={LOUDNESS_TRUE_PEAK_DB}:LRA={LOUDNESS_RANGE_LU}"
         );
-        run(&[
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            src.to_str().expect("input paths are valid unicode").into(),
-            "-af".into(),
-            dynamic_filter,
-            "-ar".into(),
-            "24000".into(),
-            "-ac".into(),
-            "1".into(),
-            "-c:a".into(),
-            "pcm_s16le".into(),
-            "-f".into(),
-            "wav".into(),
-            tmp.to_str().expect("temp paths are valid unicode").into(),
-        ])?;
+        run_with(
+            runtime,
+            &[
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-i".into(),
+                src.to_str().expect("input paths are valid unicode").into(),
+                "-af".into(),
+                dynamic_filter,
+                "-ar".into(),
+                "24000".into(),
+                "-ac".into(),
+                "1".into(),
+                "-c:a".into(),
+                "pcm_s16le".into(),
+                "-f".into(),
+                "wav".into(),
+                tmp.to_str().expect("temp paths are valid unicode").into(),
+            ],
+        )?;
         // 2. measure the pass output: the dynamic pass alone can land a few LU off
-        let report = run_capture(&[
-            "-hide_banner".into(),
-            "-nostats".into(),
-            "-i".into(),
-            tmp.to_str().expect("temp paths are valid unicode").into(),
-            "-af".into(),
-            "ebur128=peak=true".into(),
-            "-f".into(),
-            "null".into(),
-            "-".into(),
-        ])?;
+        let report = run_capture_with(
+            runtime,
+            &[
+                "-hide_banner".into(),
+                "-nostats".into(),
+                "-i".into(),
+                tmp.to_str().expect("temp paths are valid unicode").into(),
+                "-af".into(),
+                "ebur128=peak=true".into(),
+                "-f".into(),
+                "null".into(),
+                "-".into(),
+            ],
+        )?;
         let (integrated, peak) = parse_loudness_report(&report).ok_or_else(|| Error::Ffmpeg {
             stderr: format!(
                 "cannot parse ebur128 loudness report: {}",
@@ -102,26 +116,29 @@ pub fn normalize_loudness_tts_wav(src: &Path, dest: &Path) -> Result<()> {
             "volume={gain:.2}dB,alimiter=limit={:.2}:level=disabled",
             10f64.powf(LOUDNESS_TRUE_PEAK_DB / 20.0)
         );
-        run(&[
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            tmp.to_str().expect("temp paths are valid unicode").into(),
-            "-af".into(),
-            trim_filter,
-            "-ar".into(),
-            "24000".into(),
-            "-ac".into(),
-            "1".into(),
-            "-c:a".into(),
-            "pcm_s16le".into(),
-            "-f".into(),
-            "wav".into(),
-            dest.to_str()
-                .expect("output paths are valid unicode")
-                .into(),
-        ])
+        run_with(
+            runtime,
+            &[
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-i".into(),
+                tmp.to_str().expect("temp paths are valid unicode").into(),
+                "-af".into(),
+                trim_filter,
+                "-ar".into(),
+                "24000".into(),
+                "-ac".into(),
+                "1".into(),
+                "-c:a".into(),
+                "pcm_s16le".into(),
+                "-f".into(),
+                "wav".into(),
+                dest.to_str()
+                    .expect("output paths are valid unicode")
+                    .into(),
+            ],
+        )
     })();
     let _ = std::fs::remove_file(&tmp);
     result
@@ -159,7 +176,12 @@ fn report_tail(text: &str) -> String {
 /// Run `ffmpeg` and return its captured stderr (filters such as `ebur128` report
 /// measurements there). Argument array only, never a shell string.
 pub fn run_capture(args: &[String]) -> Result<String> {
-    let out = Command::new(ffmpeg_exe())
+    run_capture_with(&RuntimeConfig::from_env(), args)
+}
+
+/// Like [`run_capture`], spawning the runtime's ffmpeg binary.
+pub fn run_capture_with(runtime: &RuntimeConfig, args: &[String]) -> Result<String> {
+    let out = Command::new(&runtime.ffmpeg_exe)
         .args(args)
         .output()
         .map_err(|e| Error::Ffmpeg {
@@ -177,7 +199,12 @@ pub fn run_capture(args: &[String]) -> Result<String> {
 /// Run `ffmpeg` with the given argument array. On failure the error carries the tail of
 /// stderr; on success stderr is discarded.
 pub fn run(args: &[String]) -> Result<()> {
-    let out = Command::new(ffmpeg_exe())
+    run_with(&RuntimeConfig::from_env(), args)
+}
+
+/// Like [`run`], spawning the runtime's ffmpeg binary.
+pub fn run_with(runtime: &RuntimeConfig, args: &[String]) -> Result<()> {
+    let out = Command::new(&runtime.ffmpeg_exe)
         .args(args)
         .output()
         .map_err(|e| Error::Ffmpeg {
@@ -196,7 +223,12 @@ pub fn run(args: &[String]) -> Result<()> {
 /// `8.1.1-full_build-www.gyan.dev`. Part of the render input fingerprint
 /// (PRD §6.6.1: render 指纹含 ffmpeg 版本).
 pub fn version() -> Result<String> {
-    let out = Command::new(ffmpeg_exe())
+    version_with(&RuntimeConfig::from_env())
+}
+
+/// Like [`version`], querying the runtime's ffmpeg binary.
+pub fn version_with(runtime: &RuntimeConfig) -> Result<String> {
+    let out = Command::new(&runtime.ffmpeg_exe)
         .arg("-version")
         .output()
         .map_err(|e| Error::Ffmpeg {
@@ -225,13 +257,15 @@ pub fn version() -> Result<String> {
 mod tests {
     use super::*;
 
-    /// CC_FFMPEG pins the spawned binary: a nonexistent path surfaces the path in
-    /// the spawn error — packaged builds rely on this seam (ticket 14).
+    /// The runtime's ffmpeg binary pins what is spawned: a nonexistent path surfaces
+    /// in the spawn error — packaged builds rely on this seam (ticket 14).
     #[test]
-    fn cc_ffmpeg_env_pins_the_binary() {
-        std::env::set_var("CC_FFMPEG", "Z:/definitely/not/ffmpeg.exe");
-        let err = run(&["-version".to_string()]).unwrap_err();
-        std::env::remove_var("CC_FFMPEG");
+    fn runtime_ffmpeg_exe_pins_the_binary() {
+        let runtime = RuntimeConfig {
+            ffmpeg_exe: "Z:/definitely/not/ffmpeg.exe".into(),
+            ..RuntimeConfig::default()
+        };
+        let err = run_with(&runtime, &["-version".to_string()]).unwrap_err();
         assert!(err.to_string().contains("failed to spawn"), "{err}"); // 到达 Err 即证明缝生效：PATH 里的真 ffmpeg 会返回 Ok
     }
 }

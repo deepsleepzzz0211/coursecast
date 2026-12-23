@@ -384,7 +384,7 @@ fn build_engine(
             Some(voice) => crate::EdgeEngine::with_voice(voice),
             None => crate::EdgeEngine::from_runtime(runtime)?,
         })),
-        TtsEngineKind::Sapi => Ok(Arc::new(crate::SapiEngine::new())),
+        TtsEngineKind::Sapi => Ok(Arc::new(crate::SapiEngine::from_runtime(runtime))),
         TtsEngineKind::Fake => Ok(Arc::new(FakeTtsEngine::new())),
     }
 }
@@ -416,11 +416,7 @@ pub fn build_fallback_chain_with_voice(
     preferred: TtsEngineKind,
     edge_voice: Option<EdgeVoice>,
 ) -> Result<FallbackChain> {
-    build_fallback_chain_with_voice_config(
-        preferred,
-        edge_voice,
-        &RuntimeConfig::from_env(),
-    )
+    build_fallback_chain_with_voice_config(preferred, edge_voice, &RuntimeConfig::from_env())
 }
 
 /// Like `build_fallback_chain_with_voice`, with an explicit runtime configuration.
@@ -444,12 +440,7 @@ pub fn build_fallback_chain_with_zonos(
     edge_voice: Option<EdgeVoice>,
     zonos: crate::zonos::ZonosConfig,
 ) -> Result<FallbackChain> {
-    build_fallback_chain_with_zonos_config(
-        preferred,
-        edge_voice,
-        zonos,
-        &RuntimeConfig::from_env(),
-    )
+    build_fallback_chain_with_zonos_config(preferred, edge_voice, zonos, &RuntimeConfig::from_env())
 }
 
 /// Like `build_fallback_chain_with_zonos`, with an explicit runtime configuration.
@@ -477,7 +468,7 @@ pub fn build_fallback_chain_with_zonos_config(
                 reason: err.to_string(),
             }),
         }
-        engines.push(Arc::new(crate::SapiEngine::new()));
+        engines.push(Arc::new(crate::SapiEngine::from_runtime(runtime)));
         return Ok(FallbackChain { engines, events });
     }
     let start = REAL_REGISTRY

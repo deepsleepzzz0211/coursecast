@@ -5,62 +5,16 @@
 //! falls back to SAPI.
 
 use cc_core::command::voice::{self, VOICE_PREVIEW_WAV};
-use cc_core::zonos_model::{TEST_MODEL_READY_ENV, ZONOS_MODEL_DIR_ENV};
+use cc_core::runtime::RuntimeConfig;
 use cc_core::{
-    build_fallback_chain_with_zonos, create_project, load_project, save_project, set_voice_consent,
-    synthesize_pages, SapiEngine, Stage, SynthesisOptions, TtsEngine, TtsEngineKind, TtsRequest,
-    ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice,
+    build_fallback_chain_with_zonos_config, create_project, load_project, save_project,
+    set_voice_consent, synthesize_pages, SapiEngine, Stage, SynthesisOptions, TtsEngine,
+    TtsEngineKind, TtsRequest, ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice,
 };
-use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
-
-/// Serializes tests that mutate process-global environment variables.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Restores every environment variable a test touched, even on panic.
-struct TestEnv {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl TestEnv {
-    fn new() -> Self {
-        TestEnv { saved: Vec::new() }
-    }
-
-    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
-        self.remember(key);
-        std::env::set_var(key, value.as_ref());
-    }
-
-    fn remove(&mut self, key: &'static str) {
-        self.remember(key);
-        std::env::remove_var(key);
-    }
-
-    fn remember(&mut self, key: &'static str) {
-        if !self.saved.iter().any(|(saved, _)| *saved == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
 
 fn dead_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -82,28 +36,29 @@ fn parsed_project_with_script(data_dir: &Path, script: &str) -> (String, std::pa
 
 #[test]
 fn missing_or_corrupt_model_cache_is_model_not_ready_without_fallback_or_download() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let model_dir = tmp.path().join("model-cache");
-    env.set(ZONOS_MODEL_DIR_ENV, &model_dir);
-    env.remove(TEST_MODEL_READY_ENV);
-    env.remove("CC_ZONOS_BASE_URL");
-    env.remove("CC_TTS_ENGINE");
-    env.set("CC_ZONOS_SERVER", "Z:/definitely/not/zonos3-server.exe");
-    env.set("CC_ZONOS_EXTERNAL_PORT", dead_port().to_string());
+    let runtime = RuntimeConfig {
+        zonos_model_dir: model_dir.clone(),
+        zonos_test_model_ready: false,
+        zonos_base_url: Ok(None),
+        zonos_server_override: Some("Z:/definitely/not/zonos3-server.exe".into()),
+        zonos_external_port: dead_port(),
+        ..RuntimeConfig::default()
+    };
 
     let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
 
     // Synthesis with a missing cache: stable code + actionable guidance, no server,
     // no SAPI fallback, no download.
-    let err = voice::synthesize(
+    let err = voice::synthesize_with_config(
         &data_dir,
         &id,
         TtsEngineKind::Zonos,
         None,
         &SynthesisOptions::default(),
+        &runtime,
     )
     .unwrap_err();
     assert_eq!(err.code(), "model_not_ready", "{err}");
@@ -131,7 +86,7 @@ fn missing_or_corrupt_model_cache_is_model_not_ready_without_fallback_or_downloa
     );
 
     // Preview chain construction (the App preview path) refuses with the same code.
-    let err = voice::chain_for_project(&data_dir, &id).unwrap_err();
+    let err = voice::chain_for_project_with(&data_dir, &id, &runtime).unwrap_err();
     assert_eq!(err.code(), "model_not_ready", "{err}");
     assert!(
         err.to_string()
@@ -140,7 +95,7 @@ fn missing_or_corrupt_model_cache_is_model_not_ready_without_fallback_or_downloa
     );
 
     // Direct engine construction also refuses before trying to start the service.
-    let err = ZonosEngine::from_env(ZonosConfig::default()).unwrap_err();
+    let err = ZonosEngine::from_runtime(ZonosConfig::default(), &runtime).unwrap_err();
     assert_eq!(err.code(), "model_not_ready", "{err}");
 
     // A corrupt file (wrong bytes at a manifest path) is detected as corruption, not
@@ -148,12 +103,13 @@ fn missing_or_corrupt_model_cache_is_model_not_ready_without_fallback_or_downloa
     let corrupt = model_dir.join("gguf/backbone-ptq.gguf");
     std::fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
     std::fs::write(&corrupt, b"not the real weights").unwrap();
-    let err = voice::synthesize(
+    let err = voice::synthesize_with_config(
         &data_dir,
         &id,
         TtsEngineKind::Zonos,
         None,
         &SynthesisOptions::default(),
+        &runtime,
     )
     .unwrap_err();
     assert_eq!(err.code(), "model_not_ready", "{err}");
@@ -177,22 +133,28 @@ fn missing_or_corrupt_model_cache_is_model_not_ready_without_fallback_or_downloa
 
 #[test]
 fn ready_model_start_failure_degrades_synthesis_only_to_sapi_and_preview_errors() {
-    let _lock = lock_env();
-    let mut env = TestEnv::new();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    env.set(ZONOS_MODEL_DIR_ENV, tmp.path().join("model-cache"));
-    env.set(TEST_MODEL_READY_ENV, "1");
-    env.remove("CC_ZONOS_BASE_URL");
-    env.set("CC_ZONOS_EXTERNAL_PORT", dead_port().to_string());
-    env.set("CC_ZONOS_SERVER", "Z:/definitely/not/zonos3-server.exe");
+    let runtime = RuntimeConfig {
+        zonos_model_dir: tmp.path().join("model-cache"),
+        zonos_test_model_ready: true,
+        zonos_base_url: Ok(None),
+        zonos_external_port: dead_port(),
+        zonos_server_override: Some("Z:/definitely/not/zonos3-server.exe".into()),
+        ..RuntimeConfig::default()
+    };
 
     let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
 
     // Model ready, but service startup fails during chain construction: only offline
     // SAPI is left, and the degradation event names zonos -> sapi with a readable reason.
-    let chain = build_fallback_chain_with_zonos(TtsEngineKind::Zonos, None, ZonosConfig::default())
-        .unwrap();
+    let chain = build_fallback_chain_with_zonos_config(
+        TtsEngineKind::Zonos,
+        None,
+        ZonosConfig::default(),
+        &runtime,
+    )
+    .unwrap();
     let names: Vec<&str> = chain.engines.iter().map(|e| e.name()).collect();
     assert_eq!(
         names,

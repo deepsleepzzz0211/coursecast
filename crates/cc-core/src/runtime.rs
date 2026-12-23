@@ -61,6 +61,9 @@ pub struct RuntimeConfig {
     pub force_fake_tts: bool,
     /// Test seam forcing the fake matte engine (`CC_MATTE_ENGINE=fake`).
     pub fake_matte: bool,
+    /// Extra environment variables applied to a managed `zonos3-server` child process
+    /// (child-process test seam; never read from the parent process environment).
+    pub zonos_child_env: Vec<(OsString, OsString)>,
 }
 
 impl Default for RuntimeConfig {
@@ -86,6 +89,7 @@ impl Default for RuntimeConfig {
             fake_tts_delay_ms: None,
             force_fake_tts: false,
             fake_matte: false,
+            zonos_child_env: Vec::new(),
         }
     }
 }
@@ -96,7 +100,11 @@ impl RuntimeConfig {
     pub fn from_env() -> Self {
         let cwd = std::env::current_dir().ok();
         let exe = std::env::current_exe().ok();
-        Self::resolve(&|name| std::env::var_os(name), cwd.as_deref(), exe.as_deref())
+        Self::resolve(
+            &|name| std::env::var_os(name),
+            cwd.as_deref(),
+            exe.as_deref(),
+        )
     }
 
     /// Pure resolution seam used by the precedence tests: `env` supplies raw values,
@@ -189,9 +197,8 @@ impl RuntimeConfig {
                 } else {
                     cwd.and_then(|dir| {
                         dir.ancestors().find_map(|anc| {
-                            let candidate = anc.join(
-                                ".venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll",
-                            );
+                            let candidate = anc
+                                .join(".venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll");
                             candidate.is_file().then_some(candidate)
                         })
                     })
@@ -212,9 +219,7 @@ impl RuntimeConfig {
             None => Ok(None),
             Some(raw) => match raw.into_string() {
                 Ok(value) => Ok(Some(value)),
-                Err(value) => Err(format!(
-                    "CC_EDGE_ENDPOINT is not valid unicode: {value:?}"
-                )),
+                Err(value) => Err(format!("CC_EDGE_ENDPOINT is not valid unicode: {value:?}")),
             },
         };
 
@@ -300,6 +305,7 @@ impl RuntimeConfig {
             fake_tts_delay_ms,
             force_fake_tts,
             fake_matte,
+            zonos_child_env: Vec::new(),
         }
     }
 
@@ -318,37 +324,17 @@ impl RuntimeConfig {
     }
 }
 
-/// Resolve the packaged runtime (exe-adjacent files) and the dev ORT fallback. Safe to
-/// call repeatedly; explicit environment variables always win.
+/// Third-party startup edge: ort is built load-dynamic and reads `ORT_DYLIB_PATH` when
+/// the library is first loaded, so that one variable is the only process environment
+/// this function touches. App-level paths (ffmpeg/RVM/pdfium) are resolved by
+/// [`RuntimeConfig`] instead of being written into the process environment. Safe to
+/// call repeatedly; an explicit `ORT_DYLIB_PATH` always wins.
 pub fn prepare() {
-    pin_packaged_runtime();
     ensure_ort_dylib();
 }
 
-/// Packaged layout (ticket 14): ffmpeg.exe, onnxruntime.dll, the RVM model and
-/// pdfium.dll sit next to the exe. Dev checkouts keep the PATH/vendor/venv rules.
-fn pin_packaged_runtime() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    for (var, file) in [
-        ("CC_FFMPEG", "ffmpeg.exe"),
-        ("ORT_DYLIB_PATH", "onnxruntime.dll"),
-        ("CC_RVM_MODEL", "rvm_mobilenetv3_fp32.onnx"),
-        ("CC_PDFIUM_DLL", "pdfium.dll"),
-    ] {
-        let path = dir.join(file);
-        if std::env::var_os(var).is_none() && path.is_file() {
-            std::env::set_var(var, &path);
-        }
-    }
-}
-
-/// ort is built load-dynamic: the dll comes from ORT_DYLIB_PATH or the default search
-/// path. Dev checkouts find it in the main repo's Python venv by walking up.
+/// The dll comes from ORT_DYLIB_PATH or the default search path. Dev checkouts find it
+/// in the main repo's Python venv by walking up.
 fn ensure_ort_dylib() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some_and(|p| !p.is_empty()) {
         return;
@@ -422,12 +408,7 @@ pub fn tts_chain_with_voice_config(
     edge_voice: Option<EdgeVoice>,
     runtime: &RuntimeConfig,
 ) -> Result<FallbackChain> {
-    tts_chain_with_zonos_config(
-        preference,
-        edge_voice,
-        ZonosConfig::default(),
-        runtime,
-    )
+    tts_chain_with_zonos_config(preference, edge_voice, ZonosConfig::default(), runtime)
 }
 
 /// Build the TTS chain with the project's Edge and ZONOS preferences. The fake test
@@ -437,12 +418,7 @@ pub fn tts_chain_with_zonos(
     edge_voice: Option<EdgeVoice>,
     zonos: ZonosConfig,
 ) -> Result<FallbackChain> {
-    tts_chain_with_zonos_config(
-        preference,
-        edge_voice,
-        zonos,
-        &RuntimeConfig::from_env(),
-    )
+    tts_chain_with_zonos_config(preference, edge_voice, zonos, &RuntimeConfig::from_env())
 }
 
 /// Build the TTS chain with explicit Edge/ZONOS preferences and runtime configuration.
@@ -453,7 +429,9 @@ pub fn tts_chain_with_zonos_config(
     runtime: &RuntimeConfig,
 ) -> Result<FallbackChain> {
     if runtime.force_fake_tts || preference == TtsEngineKind::Fake {
-        return Ok(FallbackChain::single(Arc::new(fake_tts_engine_with(runtime))));
+        return Ok(FallbackChain::single(Arc::new(fake_tts_engine_with(
+            runtime,
+        ))));
     }
     if preference == TtsEngineKind::Zonos {
         return build_fallback_chain_with_zonos_config(preference, edge_voice, zonos, runtime);
@@ -618,7 +596,10 @@ mod tests {
             ("CC_EDGE_ENDPOINT", "ws://127.0.0.1:1234/test"),
             ("CC_MIMO_BASE_URL", "http://127.0.0.1:4321/v1/"),
             ("CC_ZONOS_BASE_URL", " http://127.0.0.1:59999/ "),
-            ("CC_ZONOS_SERVER", tmp.path().join("server.exe").to_str().unwrap()),
+            (
+                "CC_ZONOS_SERVER",
+                tmp.path().join("server.exe").to_str().unwrap(),
+            ),
         ]);
         let config = resolve_with(&env, Some(&cwd), None);
         assert_eq!(config.ffmpeg_exe, PathBuf::from("ffmpeg"));
@@ -660,10 +641,7 @@ mod tests {
         assert_eq!(config.edge_voice().unwrap(), EdgeVoice::Xiaoxiao);
         assert_eq!(config.edge_endpoint().unwrap(), None);
         assert_eq!(config.mimo_base_url, crate::mimo::DEFAULT_BASE_URL);
-        assert_eq!(
-            config.zonos_mirror_base,
-            zonos_model::ZONOS_MIRROR_BASE_URL
-        );
+        assert_eq!(config.zonos_mirror_base, zonos_model::ZONOS_MIRROR_BASE_URL);
         assert_eq!(config.zonos_base_url, Ok(None));
         assert_eq!(
             config.zonos_external_port,

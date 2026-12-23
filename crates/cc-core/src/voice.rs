@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::project::load_project;
+use crate::runtime::RuntimeConfig;
 use crate::wav;
 use crate::ProjectLock;
 use serde::Serialize;
@@ -30,6 +31,16 @@ pub fn configure_reference_audio(
     project_id: &str,
     src: &Path,
 ) -> Result<RefAudioInfo> {
+    configure_reference_audio_with(data_dir, project_id, src, &RuntimeConfig::from_env())
+}
+
+/// Like [`configure_reference_audio`], normalizing with an explicit runtime's ffmpeg.
+pub fn configure_reference_audio_with(
+    data_dir: &Path,
+    project_id: &str,
+    src: &Path,
+    runtime: &RuntimeConfig,
+) -> Result<RefAudioInfo> {
     let (_project, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
 
@@ -40,7 +51,7 @@ pub fn configure_reference_audio(
     std::fs::create_dir_all(dir.join("source"))?;
     let tmp = dest.with_extension("wav.tmp");
 
-    crate::ffmpeg::normalize_to_tts_wav(src, &tmp)?;
+    crate::ffmpeg::normalize_to_tts_wav_with(runtime, src, &tmp)?;
 
     let bytes = std::fs::read(&tmp)?;
     let info = wav::parse_wav(&bytes)?;

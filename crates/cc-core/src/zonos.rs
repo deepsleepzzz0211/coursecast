@@ -26,6 +26,7 @@
 //! each synthesize call lazily builds the blocking HTTP client.
 
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
 use crate::{ffmpeg, wav};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -483,6 +484,9 @@ struct CloneSpeakerCache {
 pub struct ZonosEngine {
     config: ZonosConfig,
     base_url: String,
+    /// Runtime paths (model cache, temp dir, ffmpeg binary) used by readiness checks
+    /// and audio finishing.
+    runtime: RuntimeConfig,
     /// Built lazily: `reqwest::blocking` refuses to construct inside a tokio runtime.
     http: OnceLock<reqwest::blocking::Client>,
     /// One-shot model-cache readiness check per engine instance (error message cached).
@@ -510,10 +514,17 @@ impl ZonosEngine {
         ZonosEngine {
             config,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            runtime: RuntimeConfig::default(),
             http: OnceLock::new(),
             model_checked,
             clone_speaker: Mutex::new(None),
         }
+    }
+
+    /// Replace the runtime configuration of this engine (temp dir, ffmpeg, model cache).
+    pub fn with_runtime(mut self, runtime: &RuntimeConfig) -> Self {
+        self.runtime = runtime.clone();
+        self
     }
 
     /// Build from the resolved local service (ticket 04): explicit `CC_ZONOS_BASE_URL`,
@@ -521,24 +532,21 @@ impl ZonosEngine {
     /// local model cache is verified first: not-ready returns `model_not_ready` without
     /// downloading, spawning a server, or degrading to another engine.
     pub fn from_env(config: ZonosConfig) -> Result<Self> {
-        Self::from_runtime(config, &crate::runtime::RuntimeConfig::from_env())
+        Self::from_runtime(config, &RuntimeConfig::from_env())
     }
 
     /// Build from an explicit runtime configuration: verify the model cache first,
     /// then resolve the service (explicit URL / healthy loopback / managed child).
-    pub fn from_runtime(
-        config: ZonosConfig,
-        runtime: &crate::runtime::RuntimeConfig,
-    ) -> Result<Self> {
+    pub fn from_runtime(config: ZonosConfig, runtime: &RuntimeConfig) -> Result<Self> {
         crate::zonos_model::ensure_ready_in(runtime)?;
         let base_url = crate::zonos_server::resolve_base_url_with(runtime)?;
-        Ok(Self::new(base_url, config))
+        Ok(Self::new(base_url, config).with_runtime(runtime))
     }
 
     /// Check the model cache once per instance; never downloads and never degrades.
     fn ensure_model_ready(&self) -> Result<()> {
         let checked = self.model_checked.get_or_init(|| {
-            crate::zonos_model::ensure_ready().map_err(|err| match err {
+            crate::zonos_model::ensure_ready_in(&self.runtime).map_err(|err| match err {
                 Error::ModelNotReady { message } => message,
                 other => other.to_string(),
             })
@@ -586,12 +594,12 @@ impl ZonosEngine {
     /// ingest path (private temp files only, removed on every path).
     fn normalize_to_pipeline_wav(&self, raw: &[u8]) -> Result<Vec<u8>> {
         let id = uuid::Uuid::new_v4().simple();
-        let src = std::env::temp_dir().join(format!("cc-zonos-{id}.wav"));
-        let dest = std::env::temp_dir().join(format!("cc-zonos-{id}-24k.wav"));
+        let src = self.runtime.temp_dir.join(format!("cc-zonos-{id}.wav"));
+        let dest = self.runtime.temp_dir.join(format!("cc-zonos-{id}-24k.wav"));
         let result = (|| {
             std::fs::write(&src, raw)
                 .map_err(|e| failure(format!("cannot write temp wav: {e}")))?;
-            ffmpeg::normalize_to_tts_wav(&src, &dest)?;
+            ffmpeg::normalize_to_tts_wav_with(&self.runtime, &src, &dest)?;
             let bytes = std::fs::read(&dest)
                 .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
             let info = wav::parse_wav(&bytes)?;
@@ -696,12 +704,18 @@ impl ZonosEngine {
     /// files only, removed on every path.
     fn normalize_page_loudness(&self, page: &[u8]) -> Result<Vec<u8>> {
         let id = uuid::Uuid::new_v4().simple();
-        let src = std::env::temp_dir().join(format!("cc-zonos-{id}-page.wav"));
-        let dest = std::env::temp_dir().join(format!("cc-zonos-{id}-loud.wav"));
+        let src = self
+            .runtime
+            .temp_dir
+            .join(format!("cc-zonos-{id}-page.wav"));
+        let dest = self
+            .runtime
+            .temp_dir
+            .join(format!("cc-zonos-{id}-loud.wav"));
         let result = (|| {
             std::fs::write(&src, page)
                 .map_err(|e| failure(format!("cannot write temp wav: {e}")))?;
-            ffmpeg::normalize_loudness_tts_wav(&src, &dest)?;
+            ffmpeg::normalize_loudness_tts_wav_with(&self.runtime, &src, &dest)?;
             let bytes = std::fs::read(&dest)
                 .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
             let info = wav::parse_wav(&bytes)?;

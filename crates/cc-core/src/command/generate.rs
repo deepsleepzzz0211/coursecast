@@ -8,6 +8,7 @@ use crate::consent::require_voice_clone_consent;
 use crate::error::Result;
 use crate::matte::MatteEngine;
 use crate::render::OUTPUT_MP4;
+use crate::runtime::RuntimeConfig;
 use crate::tts::{FallbackChain, TtsEngine, TtsRequest};
 use crate::{load_project, script, ProjectLock};
 use serde_json::{json, Map, Value};
@@ -125,6 +126,33 @@ impl From<bool> for MatteChoice {
 /// the orchestration owns the product-level consent gate, the segment envelope and
 /// the progress observer.
 pub fn generate(
+    data_dir: &Path,
+    project_id: &str,
+    chain: &FallbackChain,
+    matte: MatteChoice,
+    matte_engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+) -> Result<Value> {
+    generate_with(
+        &RuntimeConfig::from_env(),
+        data_dir,
+        project_id,
+        chain,
+        matte,
+        matte_engine,
+        model_path,
+        sink,
+    )
+}
+
+/// Like [`generate`], spawning ffmpeg from an explicit runtime configuration.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the generate orchestration signature plus the runtime seam"
+)]
+pub fn generate_with(
+    runtime: &RuntimeConfig,
     data_dir: &Path,
     project_id: &str,
     chain: &FallbackChain,
@@ -256,7 +284,7 @@ pub fn generate(
 
     // 2. 拼接音轨
     emit(sink, project_id, "timeline", "start", None, None, None);
-    let timeline = match render::timeline_locked(data_dir, project_id) {
+    let timeline = match render::timeline_locked_with(data_dir, project_id, runtime) {
         Ok(value) => value,
         Err(err) => {
             emit(
@@ -306,8 +334,14 @@ pub fn generate(
         emit(sink, project_id, "matte", "start", None, None, None);
         let mut engine =
             crate::command::progress::count_matte_frames(matte_engine, project_id, sink);
-        let matte = match person::matte_locked(data_dir, project_id, &mut engine, model_path, None)
-        {
+        let matte = match person::matte_locked_with(
+            data_dir,
+            project_id,
+            &mut engine,
+            model_path,
+            None,
+            runtime,
+        ) {
             Ok(value) => value,
             Err(err) => {
                 emit(
@@ -366,7 +400,7 @@ pub fn generate(
 
     // 4. 渲染成片
     emit(sink, project_id, "render", "start", None, None, None);
-    let rendered = match render::render_locked(data_dir, project_id) {
+    let rendered = match render::render_locked_with(data_dir, project_id, runtime) {
         Ok(value) => value,
         Err(err) => {
             emit(

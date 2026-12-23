@@ -302,8 +302,8 @@ pub struct VideoInfo {
     pub duration_sec: f64,
 }
 
-pub(crate) fn probe_video(path: &Path) -> Result<VideoInfo> {
-    let out = Command::new(crate::ffmpeg::ffmpeg_exe())
+pub(crate) fn probe_video(ffmpeg_exe: &Path, path: &Path) -> Result<VideoInfo> {
+    let out = Command::new(ffmpeg_exe)
         .args(["-hide_banner", "-i"])
         .arg(path)
         .output()
@@ -496,8 +496,14 @@ struct ProcessOutput {
 
 /// Decode → infer → postprocess → encode the whole clip (streaming: one frame in
 /// memory at a time besides the rec state and the preview capture).
-fn process_video(dir: &Path, video: &Path, engine: &mut dyn MatteEngine) -> Result<ProcessOutput> {
-    let info = probe_video(video)?;
+fn process_video(
+    runtime: &crate::runtime::RuntimeConfig,
+    dir: &Path,
+    video: &Path,
+    engine: &mut dyn MatteEngine,
+) -> Result<ProcessOutput> {
+    let ffmpeg_exe = runtime.ffmpeg_exe.as_path();
+    let info = probe_video(ffmpeg_exe, video)?;
     let (iw, ih) = engine.infer_size(info.width, info.height);
     let (w, h) = (info.width as usize, info.height as usize);
     engine.reset();
@@ -505,7 +511,7 @@ fn process_video(dir: &Path, video: &Path, engine: &mut dyn MatteEngine) -> Resu
     let alpha_tmp = dir.join(PERSON_DIR).join("alpha.mov.tmp");
     let fps_arg = format!("{}", info.fps);
     let size_arg = format!("{}x{}", info.width, info.height);
-    let encoder = Command::new(crate::ffmpeg::ffmpeg_exe())
+    let encoder = Command::new(ffmpeg_exe)
         .args([
             "-v",
             "error",
@@ -536,7 +542,7 @@ fn process_video(dir: &Path, video: &Path, engine: &mut dyn MatteEngine) -> Resu
         .map_err(|e| Error::Ffmpeg {
             stderr: format!("failed to spawn ffmpeg: {e}"),
         })?;
-    let decoder = Command::new(crate::ffmpeg::ffmpeg_exe())
+    let decoder = Command::new(ffmpeg_exe)
         .args(["-v", "error", "-i"])
         .arg(video)
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -653,7 +659,7 @@ fn process_video(dir: &Path, video: &Path, engine: &mut dyn MatteEngine) -> Resu
         // filenames, verified against ffmpeg 8)
         composite_checkerboard(&preview, w, &mut rgba);
         let preview_tmp = dir.join(PERSON_DIR).join("preview.png.tmp");
-        write_preview_png(&preview_tmp, &size_arg, &rgba)?;
+        write_preview_png(ffmpeg_exe, &preview_tmp, &size_arg, &rgba)?;
 
         let elapsed_sec = started.elapsed().as_secs_f64();
         Ok(ProcessOutput {
@@ -668,8 +674,8 @@ fn process_video(dir: &Path, video: &Path, engine: &mut dyn MatteEngine) -> Resu
 
 /// Pipe one composited frame through ffmpeg into the preview png. Codec forced: the
 /// muxer would otherwise pick jpeg for the .tmp name.
-fn write_preview_png(path: &Path, size_arg: &str, rgba: &[u8]) -> Result<()> {
-    let mut child = Command::new(crate::ffmpeg::ffmpeg_exe())
+fn write_preview_png(ffmpeg_exe: &Path, path: &Path, size_arg: &str, rgba: &[u8]) -> Result<()> {
+    let mut child = Command::new(ffmpeg_exe)
         .args([
             "-v",
             "error",
@@ -831,11 +837,12 @@ struct ProcessedMatte {
 }
 
 fn process_artifacts(
+    runtime: &crate::runtime::RuntimeConfig,
     dir: &Path,
     engine: &mut dyn MatteEngine,
     prepared: &PreparedMatte,
 ) -> Result<ProcessedMatte> {
-    let out = process_video(dir, &prepared.video, engine)?;
+    let out = process_video(runtime, dir, &prepared.video, engine)?;
     std::fs::rename(
         dir.join(PERSON_DIR).join("alpha.mov.tmp"),
         dir.join(ALPHA_MOV),
@@ -903,6 +910,23 @@ pub fn run_matte_locked(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
 ) -> Result<MatteReport> {
+    run_matte_locked_with(
+        project,
+        dir,
+        engine,
+        model_path,
+        &crate::runtime::RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`run_matte_locked`], spawning the runtime's ffmpeg binary.
+pub fn run_matte_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    runtime: &crate::runtime::RuntimeConfig,
+) -> Result<MatteReport> {
     let prepared = prepare_matte(dir, model_path)?;
     if let Some(report) = skip_if_recorded(project, dir, &prepared)? {
         return Ok(report);
@@ -927,7 +951,7 @@ pub fn run_matte_locked(
     save_project(project, dir)?;
     std::fs::create_dir_all(dir.join(PERSON_DIR))?;
 
-    let processed = match process_artifacts(dir, engine, &prepared) {
+    let processed = match process_artifacts(runtime, dir, engine, &prepared) {
         Ok(processed) => processed,
         Err(err) => {
             project.fail(format!("matte: {err}"))?;
@@ -957,12 +981,29 @@ pub fn run_matte_preview_locked(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
 ) -> Result<MatteReport> {
+    run_matte_preview_locked_with(
+        project,
+        dir,
+        engine,
+        model_path,
+        &crate::runtime::RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`run_matte_preview_locked`], spawning the runtime's ffmpeg binary.
+pub fn run_matte_preview_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    runtime: &crate::runtime::RuntimeConfig,
+) -> Result<MatteReport> {
     let prepared = prepare_matte(dir, model_path)?;
     if let Some(report) = skip_if_recorded(project, dir, &prepared)? {
         return Ok(report);
     }
     std::fs::create_dir_all(dir.join(PERSON_DIR))?;
-    let processed = process_artifacts(dir, engine, &prepared)?;
+    let processed = process_artifacts(runtime, dir, engine, &prepared)?;
     // the ONLY persistence: the stage record. project.stage / failed untouched.
     stage::land(
         project,
