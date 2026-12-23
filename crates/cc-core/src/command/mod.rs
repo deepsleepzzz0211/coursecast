@@ -13,6 +13,7 @@ pub mod project;
 pub mod render;
 pub mod script;
 pub mod voice;
+pub mod zonos_model;
 
 pub use person::video_set;
 pub use progress::{ProgressEvent, ProgressSink};

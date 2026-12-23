@@ -6,6 +6,7 @@
 use crate::error::{Error, Result};
 use crate::lock::ProjectLock;
 use crate::project::{save_project, OutputArtifact};
+use crate::runtime::RuntimeConfig;
 use crate::stage;
 use crate::state::Stage;
 use crate::Project;
@@ -75,8 +76,18 @@ pub fn run_slide_render(
     dir: &Path,
     source: &Path,
 ) -> Result<SlideRenderOutcome> {
+    run_slide_render_with(project, dir, source, &RuntimeConfig::from_env())
+}
+
+/// Like [`run_slide_render`], resolving pdfium from an explicit runtime configuration.
+pub fn run_slide_render_with(
+    project: &mut Project,
+    dir: &Path,
+    source: &Path,
+    runtime: &RuntimeConfig,
+) -> Result<SlideRenderOutcome> {
     let _lock = ProjectLock::acquire(dir)?;
-    run_slide_render_locked(project, dir, source)
+    run_slide_render_locked_with(project, dir, source, runtime)
 }
 
 /// Run the slide_render stage for `project` living in `dir`. Caller must hold the
@@ -87,11 +98,21 @@ pub fn run_slide_render_locked(
     dir: &Path,
     source: &Path,
 ) -> Result<SlideRenderOutcome> {
+    run_slide_render_locked_with(project, dir, source, &RuntimeConfig::from_env())
+}
+
+/// Lock-held slide_render runner with an explicit runtime configuration.
+pub fn run_slide_render_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    source: &Path,
+    runtime: &RuntimeConfig,
+) -> Result<SlideRenderOutcome> {
     let resolved = resolve_source(dir, source)?;
     let inputs = collect_inputs(&resolved)?;
 
     let source_hash = source_hash(&inputs.files)?;
-    let renderer = renderer_version(&inputs.kind)?;
+    let renderer = renderer_version(&inputs.kind, &runtime.pdfium_dll)?;
     let fingerprint = fingerprint(&source_hash, &renderer);
     let tool_version = format!("slide-render/{}+{}", env!("CARGO_PKG_VERSION"), renderer);
 
@@ -143,7 +164,7 @@ pub fn run_slide_render_locked(
         save_project(project, dir)?;
     }
 
-    let rendered = render(dir, &inputs).and_then(|outcome| {
+    let rendered = render(dir, &inputs, &runtime.pdfium_dll).and_then(|outcome| {
         let outputs = artifacts(dir, &outcome.slides)?;
         Ok((outcome, outputs))
     });
@@ -221,7 +242,7 @@ fn collect_inputs(resolved: &Path) -> Result<Inputs> {
 }
 
 /// Render the inputs into `<project_dir>/work/slides/`, returning the slide list.
-fn render(dir: &Path, inputs: &Inputs) -> Result<SlideRenderOutcome> {
+fn render(dir: &Path, inputs: &Inputs, pdfium_dll: &Path) -> Result<SlideRenderOutcome> {
     let out_dir = dir.join(SLIDES_DIR);
     // Rebuild from scratch: a re-render with fewer pages must not leave stale slide_NNN
     // files behind for the timeline stage to pick up.
@@ -230,7 +251,7 @@ fn render(dir: &Path, inputs: &Inputs) -> Result<SlideRenderOutcome> {
     }
     fs::create_dir_all(&out_dir)?;
     let slides = match inputs.kind {
-        SourceKind::Pdf => render_pdf(&inputs.files[0], &out_dir)?,
+        SourceKind::Pdf => render_pdf(&inputs.files[0], &out_dir, pdfium_dll)?,
         SourceKind::Images => transcode_images(&inputs.files, &out_dir)?,
     };
     Ok(SlideRenderOutcome {
@@ -275,20 +296,19 @@ fn source_hash(files: &[PathBuf]) -> Result<String> {
 
 /// Identity of whatever produces the pixels: the pdfium.dll binary (it has no runtime
 /// version export, so its hash is the honest version), or the image transcoder.
-fn renderer_version(kind: &SourceKind) -> Result<String> {
+fn renderer_version(kind: &SourceKind, pdfium_dll: &Path) -> Result<String> {
     Ok(match kind {
         SourceKind::Images => "image-transcode/1".into(),
         SourceKind::Pdf => {
-            let dll = find_pdfium_dll()?;
-            if !dll.is_file() {
+            if !pdfium_dll.is_file() {
                 return Err(Error::PdfiumLoad {
-                    path: dll.display().to_string(),
+                    path: pdfium_dll.display().to_string(),
                     message: "pdfium.dll not found (set CC_PDFIUM_DLL or place it in \
                               vendor/pdfium/bin/)"
                         .into(),
                 });
             }
-            format!("pdfium/{}", &file_hash(&dll)?[..16])
+            format!("pdfium/{}", &file_hash(pdfium_dll)?[..16])
         }
     })
 }
@@ -395,10 +415,9 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
     ta.len().cmp(&tb.len()).then_with(|| a.cmp(b))
 }
 
-fn render_pdf(pdf: &Path, out_dir: &Path) -> Result<Vec<String>> {
-    let dll = find_pdfium_dll()?;
-    let bindings = Pdfium::bind_to_library(&dll).map_err(|e| Error::PdfiumLoad {
-        path: dll.display().to_string(),
+fn render_pdf(pdf: &Path, out_dir: &Path, pdfium_dll: &Path) -> Result<Vec<String>> {
+    let bindings = Pdfium::bind_to_library(pdfium_dll).map_err(|e| Error::PdfiumLoad {
+        path: pdfium_dll.display().to_string(),
         message: e.to_string(),
     })?;
     let pdfium = Pdfium::new(bindings);
@@ -424,44 +443,4 @@ fn render_pdf(pdf: &Path, out_dir: &Path) -> Result<Vec<String>> {
         slides.push(format!("{SLIDES_DIR}/{name}"));
     }
     Ok(slides)
-}
-
-/// Locate pdfium.dll: explicit `CC_PDFIUM_DLL` override, then next to the running exe
-/// (how the shipped product bundles it), then `vendor/pdfium/bin/pdfium.dll` walking up
-/// from the cwd (repo checkouts), then the OS loader search path.
-fn find_pdfium_dll() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("CC_PDFIUM_DLL") {
-        return Ok(PathBuf::from(p));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let candidate = exe_dir.join("pdfium.dll");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            let candidate = exe_dir
-                .join("vendor")
-                .join("pdfium")
-                .join("bin")
-                .join("pdfium.dll");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    let mut dir = std::env::current_dir()?;
-    loop {
-        let candidate = dir
-            .join("vendor")
-            .join("pdfium")
-            .join("bin")
-            .join("pdfium.dll");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    Ok(PathBuf::from("pdfium.dll"))
 }

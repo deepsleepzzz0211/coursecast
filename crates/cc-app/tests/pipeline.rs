@@ -13,7 +13,7 @@
 use cc_app::commands::create_project_impl;
 use cc_app::pipeline::*;
 use cc_core::error::Error;
-use cc_core::{FakeMatteEngine, FakeTtsEngine, FallbackChain, MatteEngine};
+use cc_core::{FakeMatteEngine, FakeTtsEngine, FallbackChain, MatteEngine, TtsEngine, TtsRequest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -349,8 +349,8 @@ fn generate_reports_the_fallback_chain_degradation_as_the_ui_banner_source() {
         fn name(&self) -> &'static str {
             "mimo"
         }
-        fn model(&self) -> &'static str {
-            "mimo-v2.5-tts-voiceclone"
+        fn model(&self) -> String {
+            "mimo-v2.5-tts-voiceclone".to_string()
         }
         fn synthesize(&self, _: &cc_core::TtsRequest) -> cc_core::Result<Vec<u8>> {
             Err(Error::EngineFailure {
@@ -360,6 +360,7 @@ fn generate_reports_the_fallback_chain_degradation_as_the_ui_banner_source() {
         }
     }
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(FailingTts), Arc::new(FakeTtsEngine::new())],
         events: vec![cc_core::FallbackEvent {
             from: "mimo".to_string(),
@@ -404,8 +405,57 @@ fn dir_has_film(data_dir: &Path, id: &str) -> bool {
         .is_file()
 }
 
+/// Offline engine double that advertises the clone-consent requirement, so generate's
+/// oracle can be tested without a network engine or stored credentials.
+struct CloneConsentFake {
+    inner: FakeTtsEngine,
+}
+
+impl TtsEngine for CloneConsentFake {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+
+    fn requires_voice_clone_consent(&self) -> bool {
+        true
+    }
+
+    fn synthesize(&self, request: &TtsRequest) -> cc_core::error::Result<Vec<u8>> {
+        self.inner.synthesize(request)
+    }
+}
+
 #[test]
-fn generate_refuses_without_the_voice_consent_acknowledgement() {
+fn generate_preset_chain_runs_without_the_voice_consent_acknowledgement() {
+    let tmp = tempdir().unwrap();
+    let v = create_project_impl(tmp.path(), "预置免授权", Some("1920x1080")).unwrap();
+    let id = v["project_id"].as_str().unwrap().to_string();
+    let dir = tmp.path().join("projects").join(&id);
+    cc_app::commands::slide_render_impl(tmp.path(), &id, fixture_pdf().to_str().unwrap()).unwrap();
+    cc_app::commands::script_set_impl(tmp.path(), &id, &["a".into(), "b".into()]).unwrap();
+    make_person_video(&dir);
+
+    let v = generate_ok(
+        tmp.path(),
+        &id,
+        true,
+        &mut FakeMatteEngine::new(),
+        collector().1,
+    );
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        voice_consent_get_impl(tmp.path(), &id).unwrap()["granted"],
+        false,
+        "preset synthesis must not record or require voice consent"
+    );
+}
+
+#[test]
+fn generate_refuses_clone_chain_without_the_voice_consent_acknowledgement() {
     let tmp = tempdir().unwrap();
     let v = create_project_impl(tmp.path(), "合规测试", Some("1920x1080")).unwrap();
     let id = v["project_id"].as_str().unwrap().to_string();
@@ -415,7 +465,9 @@ fn generate_refuses_without_the_voice_consent_acknowledgement() {
     make_person_video(&dir);
 
     let err = {
-        let chain = FallbackChain::single(Arc::new(FakeTtsEngine::new()));
+        let chain = FallbackChain::single(Arc::new(CloneConsentFake {
+            inner: FakeTtsEngine::new(),
+        }));
         generate_impl(
             tmp.path(),
             &id,
@@ -427,6 +479,7 @@ fn generate_refuses_without_the_voice_consent_acknowledgement() {
         )
         .unwrap_err()
     };
+    assert_eq!(err.code(), "invalid_argument", "{err}");
     assert!(err.to_string().contains("声音授权确认"), "{err}");
     assert!(!dir.join("work/audio").exists(), "未授权不得产生任何合成");
 
@@ -505,8 +558,8 @@ fn voice_preview_lands_the_fixed_sample_sentence() {
         fn name(&self) -> &'static str {
             "fail"
         }
-        fn model(&self) -> &'static str {
-            "fail-tts"
+        fn model(&self) -> String {
+            "fail-tts".to_string()
         }
         fn synthesize(&self, _: &cc_core::TtsRequest) -> cc_core::Result<Vec<u8>> {
             Err(Error::EngineFailure {
@@ -674,8 +727,7 @@ fn person_video_set_copies_only_supported_formats() {
 #[test]
 #[ignore = "runs the real MiMo API; needs a stored key and network"]
 fn real_mimo_full_generate() {
-    std::env::remove_var("CC_CREDENTIALS_FILE"); // the real store, not the test seam
-    match cc_core::credentials::read_api_key() {
+    match cc_core::credentials::read_api_key_in(None) {
         // presence only; the key value is never read, printed or stored anywhere
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -720,12 +772,15 @@ fn real_mimo_full_generate() {
         &id,
         None,
         Some(ref_src.to_str().unwrap()),
-        None,
-        None,
+        cc_core::command::voice::PreferencePatch::default(),
     )
     .unwrap();
 
-    let chain = cc_core::build_fallback_chain(cc_core::TtsEngineKind::Mimo).unwrap();
+    let chain = cc_core::voice_chain::for_engine(
+        cc_core::TtsEngineKind::Mimo,
+        &cc_core::runtime::RuntimeConfig::default(),
+    )
+    .unwrap();
     let v = generate_impl(
         tmp.path(),
         &id,

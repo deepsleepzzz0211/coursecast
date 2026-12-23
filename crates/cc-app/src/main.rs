@@ -15,8 +15,9 @@ use cc_app::commands::{
 use cc_app::pipeline::{
     download_video_impl, final_video_impl, generate_impl, layout_get_impl, layout_set_impl,
     person_matte_impl, person_matte_skip_impl, person_status_impl, person_video_set_impl,
-    voice_configure_impl, voice_consent_get_impl, voice_consent_set_impl, voice_preview_chain_impl,
-    voice_status_impl, EventSink,
+    voice_catalog_impl, voice_configure_impl, voice_consent_get_impl, voice_consent_set_impl,
+    voice_preview_chain_impl, voice_reference_sample_impl, voice_status_impl,
+    zonos_model_prepare_impl, zonos_model_status_impl, EventSink,
 };
 use serde_json::Value;
 use std::io::Write;
@@ -42,6 +43,13 @@ fn progress_sink(app: &tauri::AppHandle) -> EventSink {
     })
 }
 
+fn model_progress_sink(app: &tauri::AppHandle) -> cc_core::zonos_model::ModelProgressSink {
+    let app = app.clone();
+    Arc::new(move |ev| {
+        let _ = app.emit("cc-zonos-model-progress", &ev);
+    })
+}
+
 /// Run a blocking pipeline step on the async runtime; a panic maps to the same
 /// structured error shape rather than killing the IPC handler.
 async fn blocking<F>(f: F) -> Value
@@ -61,6 +69,13 @@ where
 /// Result; business errors already ride inside the Value, so the Err side is dead.
 fn ok(value: Value) -> Result<Value, String> {
     Ok(value)
+}
+
+fn parse_optional<T>(
+    value: Option<String>,
+    parse: fn(&str) -> cc_core::Result<T>,
+) -> cc_core::Result<Option<T>> {
+    value.as_deref().map(parse).transpose()
 }
 
 #[tauri::command]
@@ -151,6 +166,16 @@ fn voice_status(state: tauri::State<'_, AppState>, project_id: String) -> Value 
     to_json(voice_status_impl(&state.data_dir, &project_id))
 }
 
+/// Canonical voice catalog (12 ZONOS presets, languages, defaults, samples).
+#[tauri::command]
+fn voice_catalog() -> Value {
+    to_json(voice_catalog_impl())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri command signature is the frontend contract"
+)]
 #[tauri::command]
 async fn voice_configure(
     state: tauri::State<'_, AppState>,
@@ -159,23 +184,30 @@ async fn voice_configure(
     audio_path: Option<String>,
     engine: Option<String>,
     edge_voice: Option<String>,
+    zonos_mode: Option<String>,
+    zonos_voice: Option<String>,
+    zonos_language: Option<String>,
 ) -> Result<Value, String> {
     let data_dir = state.data_dir.clone();
-    let engine = match engine
-        .as_deref()
-        .map(str::parse::<cc_core::TtsEngineKind>)
-        .transpose()
-    {
-        Ok(engine) => engine,
+    let parsed = (|| -> cc_core::Result<_> {
+        Ok((
+            parse_optional(engine, |s| s.parse::<cc_core::TtsEngineKind>())?,
+            parse_optional(edge_voice, cc_core::EdgeVoice::parse)?,
+            parse_optional(zonos_mode, |s| s.parse::<cc_core::ZonosMode>())?,
+            parse_optional(zonos_voice, |s| s.parse::<cc_core::ZonosVoice>())?,
+            parse_optional(zonos_language, |s| s.parse::<cc_core::ZonosLanguage>())?,
+        ))
+    })();
+    let (engine, edge_voice, zonos_mode, zonos_voice, zonos_language) = match parsed {
+        Ok(parsed) => parsed,
         Err(e) => return ok(error_json(&e)),
     };
-    let edge_voice = match edge_voice
-        .as_deref()
-        .map(cc_core::EdgeVoice::parse)
-        .transpose()
-    {
-        Ok(voice) => voice,
-        Err(e) => return ok(error_json(&e)),
+    let preference = cc_core::command::voice::PreferencePatch {
+        engine,
+        edge_voice,
+        zonos_mode,
+        zonos_voice,
+        zonos_language,
     };
     ok(blocking(move || {
         voice_configure_impl(
@@ -183,11 +215,19 @@ async fn voice_configure(
             &project_id,
             api_key.as_deref(),
             audio_path.as_deref(),
-            engine,
-            edge_voice,
+            preference,
         )
     })
     .await)
+}
+
+/// Read a preset voice's original reference sample from the local model cache.
+#[tauri::command]
+fn voice_reference_sample(voice: String) -> Value {
+    match voice.parse::<cc_core::ZonosVoice>() {
+        Ok(voice) => to_json(voice_reference_sample_impl(voice)),
+        Err(e) => error_json(&e),
+    }
 }
 
 #[tauri::command]
@@ -206,6 +246,20 @@ async fn voice_preview(
 #[tauri::command]
 fn voice_consent_get(state: tauri::State<'_, AppState>, project_id: String) -> Value {
     to_json(voice_consent_get_impl(&state.data_dir, &project_id))
+}
+
+/// Step 4: read-only ZONOS model cache status (never downloads).
+#[tauri::command]
+async fn zonos_model_status() -> Result<Value, String> {
+    ok(blocking(zonos_model_status_impl).await)
+}
+
+/// Step 4: explicit ZONOS model prepare. Progress (download/verify) streams on the
+/// `cc-zonos-model-progress` event; failures return the standard structured envelope.
+#[tauri::command]
+async fn zonos_model_prepare(app: tauri::AppHandle) -> Result<Value, String> {
+    let sink = model_progress_sink(&app);
+    ok(blocking(move || zonos_model_prepare_impl(&sink)).await)
 }
 
 #[expect(
@@ -394,6 +448,7 @@ fn write_fatal_log(app_id: &str, message: &str) {
 
 fn main() {
     cc_core::runtime::prepare();
+    let _zonos_shutdown = cc_core::zonos_server::ShutdownGuard::new();
     let context = tauri::generate_context!();
     let app_id = context.config().identifier.clone();
     let result = tauri::Builder::default()
@@ -420,10 +475,14 @@ fn main() {
             script_split,
             script_balance,
             voice_status,
+            voice_catalog,
             voice_configure,
             voice_preview,
+            voice_reference_sample,
             voice_consent_get,
             voice_consent_set,
+            zonos_model_status,
+            zonos_model_prepare,
             person_status,
             person_video_set,
             person_matte_skip,
@@ -435,6 +494,7 @@ fn main() {
             download_video,
         ])
         .run(context);
+    cc_core::zonos_server::shutdown();
     if let Err(err) = result {
         let message = format!("[cc-app] fatal: {err}");
         write_fatal_log(&app_id, &message);

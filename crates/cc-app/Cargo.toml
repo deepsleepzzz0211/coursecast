@@ -23,6 +23,8 @@ tempfile = { workspace = true }
 image = { workspace = true }
 sha2 = { workspace = true }
 zip = { version = "9.1.0", default-features = false, features = ["deflate"] }
+wiremock = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lib]
 name = "cc_app"

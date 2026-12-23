@@ -4,8 +4,9 @@
 use crate::command::paths;
 use crate::command::pptx;
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use crate::script;
-use crate::{load_project, run_slide_render_locked, ProjectLock};
+use crate::{load_project, run_slide_render_locked_with, ProjectLock};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,21 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
 /// Ingest a deck (PDF direct, PPTX via local PowerPoint COM, image folder as-is) and
 /// run the slide_render stage.
 pub fn slide_render(data_dir: &Path, project_id: &str, source_path: &str) -> Result<Value> {
+    slide_render_with(
+        data_dir,
+        project_id,
+        source_path,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`slide_render`], resolving pdfium through an explicit runtime configuration.
+pub fn slide_render_with(
+    data_dir: &Path,
+    project_id: &str,
+    source_path: &str,
+    runtime: &RuntimeConfig,
+) -> Result<Value> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
     let source = paths::resolve(&dir, Path::new(source_path));
     if !source.is_file() && !source.is_dir() {
@@ -65,7 +81,7 @@ pub fn slide_render(data_dir: &Path, project_id: &str, source_path: &str) -> Res
         PathBuf::from(deck_pdf_rel)
     };
 
-    let outcome = run_slide_render_locked(&mut project, &dir, &render_source)?;
+    let outcome = run_slide_render_locked_with(&mut project, &dir, &render_source, runtime)?;
     Ok(json!({
         "ok": true,
         "project_id": project.project_id,

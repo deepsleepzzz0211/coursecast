@@ -264,8 +264,8 @@ impl cc_core::TtsEngine for AlwaysUnauthorized {
         "mimo"
     }
 
-    fn model(&self) -> &'static str {
-        "mimo-v2.5-tts-voiceclone"
+    fn model(&self) -> String {
+        "mimo-v2.5-tts-voiceclone".to_string()
     }
 
     fn synthesize(&self, _request: &cc_core::TtsRequest) -> cc_core::Result<Vec<u8>> {

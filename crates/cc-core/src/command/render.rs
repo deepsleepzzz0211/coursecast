@@ -4,10 +4,12 @@
 use super::Confirmation;
 use crate::cleanup::{clean_artifacts, CLEAN_STAGES};
 use crate::error::{Error, Result};
-use crate::render::{self, Layout, Placement};
+use crate::render::{self, Layout, Placement, RenderSummary};
+use crate::runtime::RuntimeConfig;
 use crate::state::Stage;
-use crate::timeline;
+use crate::timeline::{self, TimelineSummary};
 use crate::{load_project, ProjectLock};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -106,39 +108,118 @@ pub fn layout_set(data_dir: &Path, project_id: &str, patch: LayoutPatch<'_>) -> 
     }))
 }
 
+/// Typed `timeline` command report: the stage's `TimelineSummary` plus the project
+/// facts the shells serialize into the canonical `{ok,...}` envelope.
+#[derive(Debug, Clone)]
+pub struct TimelineReport {
+    pub project_id: String,
+    pub stage: Stage,
+    pub summary: TimelineSummary,
+}
+
+impl TimelineReport {
+    /// Canonical `{ok:true,...}` envelope (field set unchanged from the JSON contract).
+    pub fn envelope(&self) -> Value {
+        json!({
+            "ok": true,
+            "project_id": self.project_id,
+            "stage": self.stage,
+            "gap_sec": self.summary.gap_sec,
+            "fade_out_sec": self.summary.fade_out_sec,
+            "pages": self.summary.pages,
+            "turn_points_sec": self.summary.turn_points_sec,
+            "total_sec": self.summary.total_sec,
+            "fingerprint": self.summary.fingerprint,
+            "skipped": self.summary.skipped,
+            "artifacts": {
+                "concat_txt": self.summary.concat_txt,
+                "voice_full": self.summary.voice_full,
+            },
+            "next": "运行 person_matte 处理人像，然后 render 渲染成片",
+        })
+    }
+}
+
+impl Serialize for TimelineReport {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.envelope().serialize(serializer)
+    }
+}
+
+/// Typed `render` command report: the stage's `RenderSummary` plus the project facts
+/// the shells serialize into the canonical `{ok,...}` envelope.
+#[derive(Debug, Clone)]
+pub struct RenderReport {
+    pub project_id: String,
+    pub stage: Stage,
+    pub summary: RenderSummary,
+}
+
+impl RenderReport {
+    /// Canonical `{ok:true,...}` envelope (field set unchanged from the JSON contract).
+    pub fn envelope(&self) -> Value {
+        json!({
+            "ok": true,
+            "project_id": self.project_id,
+            "stage": self.stage,
+            "output_path": self.summary.output_path,
+            "total_sec": self.summary.total_sec,
+            "turn_points_sec": self.summary.turn_points_sec,
+            "pip": {
+                "source": self.summary.pip_source,
+                "input": self.summary.person_input,
+            },
+            "layout": layout_json(&self.summary.layout),
+            "fingerprint": self.summary.fingerprint,
+            "skipped": self.summary.skipped,
+            "artifacts": { "final_mp4": self.summary.output_path },
+            "next": "成片已生成：output/final.mp4",
+        })
+    }
+}
+
+impl Serialize for RenderReport {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.envelope().serialize(serializer)
+    }
+}
+
 /// Build the timeline under the command boundary's lock.
-pub fn timeline(data_dir: &Path, project_id: &str) -> Result<Value> {
+pub fn timeline(data_dir: &Path, project_id: &str) -> Result<TimelineReport> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
     timeline_locked(data_dir, project_id)
 }
 
 /// Lock-held form for the generate orchestration. Caller must hold the project lock.
-pub fn timeline_locked(data_dir: &Path, project_id: &str) -> Result<Value> {
+pub fn timeline_locked(data_dir: &Path, project_id: &str) -> Result<TimelineReport> {
+    timeline_locked_with(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Lock-held timeline form with an explicit runtime configuration.
+pub fn timeline_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<TimelineReport> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
-    let summary = timeline::run_locked(&mut project, &dir)?;
-    Ok(json!({
-        "ok": true,
-        "project_id": project.project_id,
-        "stage": project.stage,
-        "gap_sec": summary.gap_sec,
-        "fade_out_sec": summary.fade_out_sec,
-        "pages": summary.pages,
-        "turn_points_sec": summary.turn_points_sec,
-        "total_sec": summary.total_sec,
-        "fingerprint": summary.fingerprint,
-        "skipped": summary.skipped,
-        "artifacts": {
-            "concat_txt": summary.concat_txt,
-            "voice_full": summary.voice_full,
-        },
-        "next": "运行 person_matte 处理人像，然后 render 渲染成片",
-    }))
+    let summary = timeline::run_locked_with(&mut project, &dir, runtime)?;
+    Ok(TimelineReport {
+        project_id: project.project_id,
+        stage: project.stage,
+        summary,
+    })
 }
 
 /// Ensure the timeline is current, then render. This is the one ordering policy for
 /// CLI, MCP and the app's generate orchestration.
-pub fn render(data_dir: &Path, project_id: &str) -> Result<Value> {
+pub fn render(data_dir: &Path, project_id: &str) -> Result<RenderReport> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
     render_locked(data_dir, project_id)
@@ -146,27 +227,24 @@ pub fn render(data_dir: &Path, project_id: &str) -> Result<Value> {
 
 /// Ensure the timeline is current, then render. This is the one ordering policy for
 /// CLI, MCP and the app's generate orchestration. Caller must hold the project lock.
-pub fn render_locked(data_dir: &Path, project_id: &str) -> Result<Value> {
+pub fn render_locked(data_dir: &Path, project_id: &str) -> Result<RenderReport> {
+    render_locked_with(data_dir, project_id, &RuntimeConfig::from_env())
+}
+
+/// Lock-held render form with an explicit runtime configuration.
+pub fn render_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    runtime: &RuntimeConfig,
+) -> Result<RenderReport> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
-    timeline::run_locked(&mut project, &dir)?;
-    let summary = render::run_locked(&mut project, &dir)?;
-    Ok(json!({
-        "ok": true,
-        "project_id": project.project_id,
-        "stage": project.stage,
-        "output_path": summary.output_path,
-        "total_sec": summary.total_sec,
-        "turn_points_sec": summary.turn_points_sec,
-        "pip": {
-            "source": summary.pip_source,
-            "input": summary.person_input,
-        },
-        "layout": layout_json(&summary.layout),
-        "fingerprint": summary.fingerprint,
-        "skipped": summary.skipped,
-        "artifacts": { "final_mp4": summary.output_path },
-        "next": "成片已生成：output/final.mp4",
-    }))
+    timeline::run_locked_with(&mut project, &dir, runtime)?;
+    let summary = render::run_locked_with(&mut project, &dir, runtime)?;
+    Ok(RenderReport {
+        project_id: project.project_id,
+        stage: project.stage,
+        summary,
+    })
 }
 
 /// Remove one stage's intermediate artifacts after explicit confirmation.
@@ -247,4 +325,127 @@ pub fn download(data_dir: &Path, project_id: &str, target_dir: &Path) -> Result<
         "project_id": project_id,
         "saved": candidate.display().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{Placement, DEFAULT_WIDTH_PCT};
+    use crate::timeline::PageTiming;
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("envelope is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn sample_timeline() -> TimelineReport {
+        TimelineReport {
+            project_id: "p1".into(),
+            stage: Stage::TtsDone,
+            summary: TimelineSummary {
+                pages: vec![PageTiming {
+                    page: 1,
+                    audio_sec: 2.0,
+                    display_sec: 2.0,
+                }],
+                turn_points_sec: Vec::new(),
+                total_sec: 2.0,
+                gap_sec: 0.6,
+                fade_out_sec: 1.0,
+                fingerprint: "sha256:abc".into(),
+                skipped: false,
+                concat_txt: "work/concat.txt".into(),
+                voice_full: "work/audio/voice_full.wav".into(),
+            },
+        }
+    }
+
+    fn sample_render() -> RenderReport {
+        RenderReport {
+            project_id: "p1".into(),
+            stage: Stage::Done,
+            summary: RenderSummary {
+                output_path: "output/final.mp4".into(),
+                total_sec: 2.0,
+                turn_points_sec: Vec::new(),
+                pip_source: "card".into(),
+                person_input: String::new(),
+                layout: render::Layout {
+                    placement: Placement::Free {
+                        x_pct: 78.0,
+                        y_pct: 72.0,
+                    },
+                    width_pct: DEFAULT_WIDTH_PCT,
+                    shape: "rounded_rect".into(),
+                    transition: "hard".into(),
+                },
+                fingerprint: "sha256:def".into(),
+                skipped: true,
+            },
+        }
+    }
+
+    #[test]
+    fn timeline_report_serializes_the_canonical_envelope_field_set() {
+        let envelope = serde_json::to_value(sample_timeline()).unwrap();
+        assert_eq!(
+            keys(&envelope),
+            vec![
+                "artifacts",
+                "fade_out_sec",
+                "fingerprint",
+                "gap_sec",
+                "next",
+                "ok",
+                "pages",
+                "project_id",
+                "skipped",
+                "stage",
+                "total_sec",
+                "turn_points_sec",
+            ]
+        );
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["stage"], "tts_done");
+        assert_eq!(
+            keys(&envelope["artifacts"]),
+            vec!["concat_txt", "voice_full"]
+        );
+        assert_eq!(envelope["artifacts"]["concat_txt"], "work/concat.txt");
+    }
+
+    #[test]
+    fn render_report_serializes_the_canonical_envelope_field_set() {
+        let envelope = serde_json::to_value(sample_render()).unwrap();
+        assert_eq!(
+            keys(&envelope),
+            vec![
+                "artifacts",
+                "fingerprint",
+                "layout",
+                "next",
+                "ok",
+                "output_path",
+                "pip",
+                "project_id",
+                "skipped",
+                "stage",
+                "total_sec",
+                "turn_points_sec",
+            ]
+        );
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["stage"], "done");
+        assert_eq!(keys(&envelope["pip"]), vec!["input", "source"]);
+        assert_eq!(envelope["pip"]["source"], "card");
+        assert_eq!(envelope["artifacts"]["final_mp4"], "output/final.mp4");
+        assert_eq!(envelope["layout"]["mode"], "free");
+        assert_eq!(envelope["layout"]["x_pct"], 78.0);
+    }
 }

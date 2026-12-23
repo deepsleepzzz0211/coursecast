@@ -31,9 +31,13 @@ if ls "$INSTALL" | grep -qi 'ffprobe'; then
   echo "✗ 包内含 ffprobe（票面禁止）" >&2
   exit 1
 fi
-for f in ffmpeg.exe onnxruntime.dll rvm_mobilenetv3_fp32.onnx pdfium.dll LICENSE SOURCE-OFFER.txt cc-cli.exe; do
+for f in ffmpeg.exe onnxruntime.dll rvm_mobilenetv3_fp32.onnx pdfium.dll LICENSE SOURCE-OFFER.txt cc-cli.exe \
+  zonos3-server.exe ggml-base.dll ggml-cpu.dll ggml.dll ZONOS3-LICENSE ZONOS3-NOTICE; do
   [ -f "$INSTALL/$f" ] || { echo "✗ 缺 $f" >&2; exit 1; }
 done
+[ -d "$INSTALL/ZONOS3-LICENSES" ] || { echo "✗ 缺 ZONOS3-LICENSES/" >&2; exit 1; }
+[ -f "$INSTALL/ZONOS3-LICENSES/mini-sglang-MIT.txt" ] \
+  || { echo "✗ ZONOS3 第三方许可文本不完整" >&2; exit 1; }
 echo "  ✓ 运行时与许可文件齐全，无 ffprobe"
 
 # 剥离环境（PATH 只有 System32）：任何对开发机 Python/Node/ffmpeg/主仓库的隐式依赖都会当场暴露

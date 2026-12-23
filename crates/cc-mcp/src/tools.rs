@@ -128,27 +128,30 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "voice_configure",
-            description: "配置声音：参考音频转码为 24kHz 单声道 wav 入库，把 MiMo API Key 存入 Windows 凭据管理器（密钥绝不回显），和/或记录《声音授权确认》（consent）。克隆引擎 mimo 在未确认时会拒绝合成",
+            description: "配置声音：参考音频转码为 24kHz 单声道 wav 入库，把 MiMo API Key 存入 Windows 凭据管理器（密钥绝不回显），记录《声音授权确认》（consent），并持久化引擎偏好（zonos 含预置/克隆、音色与语言）。克隆引擎 mimo 或 zonos 克隆模式在未确认时会拒绝合成",
             schema: schema(
                 json!({
                     "project_id": prop("string", "项目 ID"),
-                    "engine": prop("string", "TTS 引擎意图：fake | mimo | edge | sapi（决定 next 建议文案）"),
+                    "engine": prop("string", "TTS 引擎意图：fake | zonos | mimo | edge | sapi（决定 next 建议文案）"),
                     "ref_audio": prop("string", "参考录音路径（m4a/mp3/wav）"),
                     "api_key": prop("string", "MiMo API Key（只入凭据存储，不出现在返回值）"),
                     "consent": prop("boolean", "《声音授权确认》= true 记录，false 撤销；克隆前必须为 true"),
                     "edge_voice": prop("string", "Edge 音色：xiaoxiao（默认）| yunxi；engine=edge 时持久化该选择"),
+                    "zonos_mode": prop("string", "ZONOS 模式：preset（预置音色，默认）| clone（声音克隆）"),
+                    "zonos_voice": prop("string", "ZONOS 预置音色：meilin（中文默认）| haoran | cillian | imogen（英文默认）| jett | morgana | rupert | sakura | savannah | thaddeus | willow | wyatt"),
+                    "zonos_language": prop("string", "ZONOS 项目语言：zh（中文，默认）| en（英文）"),
                 }),
                 &["project_id", "engine"],
             ),
         },
         ToolSpec {
             name: "voice_synthesize",
-            description: "按页合成语音到 work/audio/slide_NNN.wav（输入指纹幂等：相同输入已合成页自动跳过；失败页单独可重试）",
+            description: "按页合成语音到 work/audio/slide_NNN.wav（输入指纹幂等：相同输入已合成页自动跳过；失败页单独可重试；ZONOS 在模型就绪但服务失败时仅降级离线 SAPI 并记录 fallback）",
             schema: schema(
                 json!({
                     "project_id": prop("string", "项目 ID"),
                     "pages": prop("string", "页子集，如 `3`、`1-5`、`1-3,7`；缺省全部页"),
-                    "engine": prop("string", "TTS 引擎：fake（离线默认）| mimo（克隆，沿降级链滑落）| edge（Edge 朗读）| sapi（Windows 系统语音）"),
+                    "engine": prop("string", "TTS 引擎：fake（离线默认）| zonos（本地 ZONOS3-Mini，按项目偏好）| mimo（克隆，沿降级链滑落）| edge（Edge 朗读）| sapi（Windows 系统语音）"),
                 }),
                 &["project_id"],
             ),
@@ -365,6 +368,15 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
             let edge_voice = arg_opt_str(args, "edge_voice")?
                 .map(|v| cc_core::EdgeVoice::parse(&v))
                 .transpose()?;
+            let zonos_mode = arg_opt_str(args, "zonos_mode")?
+                .map(|v| v.parse::<cc_core::ZonosMode>())
+                .transpose()?;
+            let zonos_voice = arg_opt_str(args, "zonos_voice")?
+                .map(|v| v.parse::<cc_core::ZonosVoice>())
+                .transpose()?;
+            let zonos_language = arg_opt_str(args, "zonos_language")?
+                .map(|v| v.parse::<cc_core::ZonosLanguage>())
+                .transpose()?;
             let audio = arg_opt_str(args, "ref_audio")?;
             let api_key = arg_opt_str(args, "api_key")?;
             let consent = arg_opt_bool(args, "consent")?;
@@ -381,8 +393,13 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
                 api_key.as_deref(),
                 audio_path.as_deref(),
                 consent.map(Into::into),
-                Some(engine),
-                edge_voice,
+                cc_core::command::voice::PreferencePatch {
+                    engine: Some(engine),
+                    edge_voice,
+                    zonos_mode,
+                    zonos_voice,
+                    zonos_language,
+                },
             )
         }
         "voice_synthesize" => {
@@ -411,7 +428,9 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
             }
             let model_path = cc_core::runtime::model_path();
             let mut engine = cc_core::runtime::matte_engine()?;
-            cc_core::command::person::matte(data_dir, &id, engine.as_mut(), &model_path, None)
+            let report =
+                cc_core::command::person::matte(data_dir, &id, engine.as_mut(), &model_path, None)?;
+            Ok(serde_json::to_value(&report)?)
         }
         "person_status" => {
             let id = arg_project_id(args)?;
@@ -441,7 +460,8 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Args) -> cc_core::Result<Value
         }
         "render" => {
             let id = arg_project_id(args)?;
-            cc_core::command::render::render(data_dir, &id)
+            let report = cc_core::command::render::render(data_dir, &id)?;
+            Ok(serde_json::to_value(&report)?)
         }
         "artifact_clean" => {
             let id = arg_project_id(args)?;

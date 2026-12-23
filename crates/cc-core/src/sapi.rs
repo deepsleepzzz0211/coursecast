@@ -16,6 +16,7 @@
 //! behind.
 
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
 use crate::{ffmpeg, wav};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -23,12 +24,23 @@ use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug)]
-pub struct SapiEngine;
+#[derive(Debug, Clone)]
+pub struct SapiEngine {
+    /// Runtime paths (temp dir + ffmpeg binary) used for the private temp files and
+    /// the normalization pass.
+    runtime: RuntimeConfig,
+}
 
 impl SapiEngine {
     pub fn new() -> Self {
-        SapiEngine
+        Self::from_runtime(&RuntimeConfig::default())
+    }
+
+    /// Build the engine with explicit runtime paths.
+    pub fn from_runtime(runtime: &RuntimeConfig) -> Self {
+        SapiEngine {
+            runtime: runtime.clone(),
+        }
     }
 }
 
@@ -46,8 +58,10 @@ fn engine_failure(message: impl Into<String>) -> Error {
 }
 
 /// Private temp wav file for one synthesis attempt.
-fn temp_wav_path() -> PathBuf {
-    std::env::temp_dir().join(format!("cc-sapi-{}.wav", uuid::Uuid::new_v4().simple()))
+fn temp_wav_path(runtime: &RuntimeConfig) -> PathBuf {
+    runtime
+        .temp_dir
+        .join(format!("cc-sapi-{}.wav", uuid::Uuid::new_v4().simple()))
 }
 
 /// Embed `s` as a PowerShell single-quoted literal: the only escape inside single quotes
@@ -113,20 +127,21 @@ impl SapiEngine {
         }
         // SAPI writes its default format (16kHz mono on current Windows): normalize into
         // the pipeline format so the voice-track concat needs no resampling later.
-        let norm = temp_wav_path();
-        let normalized = ffmpeg::normalize_to_tts_wav(raw, &norm).and_then(|_| {
-            let bytes = std::fs::read(&norm)
-                .map_err(|e| engine_failure(format!("normalized wav missing: {e}")))?;
-            let info = wav::parse_wav(&bytes)?;
-            if !is_pipeline_format(info) {
-                // defensive: ffmpeg was told exactly this; a mismatch means a broken build
-                return Err(engine_failure(format!(
-                    "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-                    info.sample_rate, info.channels, info.bits_per_sample
-                )));
-            }
-            Ok(bytes)
-        });
+        let norm = temp_wav_path(&self.runtime);
+        let normalized =
+            ffmpeg::normalize_to_tts_wav_with(&self.runtime, raw, &norm).and_then(|_| {
+                let bytes = std::fs::read(&norm)
+                    .map_err(|e| engine_failure(format!("normalized wav missing: {e}")))?;
+                let info = wav::parse_wav(&bytes)?;
+                if !is_pipeline_format(info) {
+                    // defensive: ffmpeg was told exactly this; a mismatch means a broken build
+                    return Err(engine_failure(format!(
+                        "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
+                        info.sample_rate, info.channels, info.bits_per_sample
+                    )));
+                }
+                Ok(bytes)
+            });
         let _ = std::fs::remove_file(&norm);
         normalized
     }
@@ -137,12 +152,16 @@ impl TtsEngine for SapiEngine {
         "sapi"
     }
 
-    fn model(&self) -> &'static str {
-        "system-speech"
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Sapi
+    }
+
+    fn model(&self) -> String {
+        "system-speech".to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
-        let raw = temp_wav_path();
+        let raw = temp_wav_path(&self.runtime);
         let result = self.synthesize_inner(request, &raw);
         let _ = std::fs::remove_file(&raw); // best effort, also on failure paths
         result

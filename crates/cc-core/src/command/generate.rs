@@ -4,11 +4,13 @@
 
 use crate::command::progress::{emit, ProgressSink};
 use crate::command::{person, render, voice};
-use crate::consent::voice_consent_granted;
-use crate::error::{Error, Result};
+use crate::consent::require_voice_clone_consent;
+use crate::error::Result;
 use crate::matte::MatteEngine;
 use crate::render::OUTPUT_MP4;
-use crate::tts::{FallbackChain, TtsEngine, TtsRequest};
+use crate::runtime::RuntimeConfig;
+use crate::tts::{TtsEngine, TtsRequest};
+use crate::voice_chain::FallbackChain;
 use crate::{load_project, script, ProjectLock};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -25,8 +27,24 @@ impl TtsEngine for CountingTts {
         self.inner.name()
     }
 
-    fn model(&self) -> &'static str {
+    fn model(&self) -> String {
         self.inner.model()
+    }
+
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        self.inner.kind()
+    }
+
+    fn requires_voice_clone_consent(&self) -> bool {
+        self.inner.requires_voice_clone_consent()
+    }
+
+    fn page_timeout(
+        &self,
+        configured: std::time::Duration,
+        request: &TtsRequest,
+    ) -> std::time::Duration {
+        self.inner.page_timeout(configured, request)
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
@@ -71,10 +89,7 @@ fn chain_with_page_events(
             }) as Arc<dyn TtsEngine>
         })
         .collect();
-    FallbackChain {
-        engines,
-        events: chain.events.clone(),
-    }
+    FallbackChain::new(engines, chain.events.clone()).with_policy(chain.policy.clone())
 }
 
 fn segment_failure(
@@ -121,16 +136,41 @@ pub fn generate(
     model_path: &Path,
     sink: Option<&ProgressSink>,
 ) -> Result<Value> {
-    // 0. 合规门：未勾选《声音授权确认》不得生成。 One lock spans all four segments,
-    //    matching the original generate transaction; segment commands use their
-    //    lock-held forms.
+    generate_with(
+        &RuntimeConfig::from_env(),
+        data_dir,
+        project_id,
+        chain,
+        matte,
+        matte_engine,
+        model_path,
+        sink,
+    )
+}
+
+/// Like [`generate`], spawning ffmpeg from an explicit runtime configuration.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the generate orchestration signature plus the runtime seam"
+)]
+pub fn generate_with(
+    runtime: &RuntimeConfig,
+    data_dir: &Path,
+    project_id: &str,
+    chain: &FallbackChain,
+    matte: MatteChoice,
+    matte_engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+) -> Result<Value> {
+    // 0. 合规门：只有会走克隆引擎的链才要求《声音授权确认》，预置合成免授权。
+    //    One lock spans all four segments, matching the original generate transaction;
+    //    segment commands use their lock-held forms.
     let (_, lock_dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&lock_dir)?;
-    let (_, dir) = load_project(data_dir, project_id)?;
-    if !voice_consent_granted(&dir) {
-        return Err(Error::InvalidArgument(
-            "请先在「配置声音」一步勾选《声音授权确认》（本人声音或已获授权）后才能生成".into(),
-        ));
+    let (project, dir) = load_project(data_dir, project_id)?;
+    if crate::voice_chain::requires_clone_consent(&project.tts, chain) {
+        require_voice_clone_consent(&dir)?;
     }
     let page_total = script::read_script_pages(&dir).map(|p| p.len() as u32).ok();
 
@@ -227,7 +267,7 @@ pub fn generate(
             .iter()
             .chain(report.generated.iter())
             .next()
-            .and_then(|p| project.stages.get(&format!("tts:{p}")))
+            .and_then(|p| project.stages.get(&crate::tts::page_stage_key(*p)))
             .map(|r| r.tool_version.clone())
             .unwrap_or_default()
     };
@@ -246,8 +286,8 @@ pub fn generate(
 
     // 2. 拼接音轨
     emit(sink, project_id, "timeline", "start", None, None, None);
-    let timeline = match render::timeline_locked(data_dir, project_id) {
-        Ok(value) => value,
+    let timeline = match render::timeline_locked_with(data_dir, project_id, runtime) {
+        Ok(report) => report,
         Err(err) => {
             emit(
                 sink,
@@ -268,7 +308,7 @@ pub fn generate(
             ));
         }
     };
-    let timeline_state = if timeline["skipped"].as_bool().unwrap_or(false) {
+    let timeline_state = if timeline.summary.skipped {
         "skipped"
     } else {
         "done"
@@ -286,8 +326,8 @@ pub fn generate(
         "timeline".into(),
         json!({
             "state": timeline_state,
-            "total_sec": timeline["total_sec"],
-            "turn_points_sec": timeline["turn_points_sec"],
+            "total_sec": timeline.summary.total_sec,
+            "turn_points_sec": timeline.summary.turn_points_sec,
         }),
     );
 
@@ -296,8 +336,14 @@ pub fn generate(
         emit(sink, project_id, "matte", "start", None, None, None);
         let mut engine =
             crate::command::progress::count_matte_frames(matte_engine, project_id, sink);
-        let matte = match person::matte_locked(data_dir, project_id, &mut engine, model_path, None)
-        {
+        let matte = match person::matte_locked_with(
+            data_dir,
+            project_id,
+            &mut engine,
+            model_path,
+            None,
+            runtime,
+        ) {
             Ok(value) => value,
             Err(err) => {
                 emit(
@@ -319,29 +365,23 @@ pub fn generate(
                 ));
             }
         };
-        let state = if matte["skipped"].as_bool().unwrap_or(false) {
-            "skipped"
-        } else {
-            "done"
-        };
+        let report = matte.report;
+        let state = if report.skipped { "skipped" } else { "done" };
         emit(
             sink,
             project_id,
             "matte",
             state,
-            Some(matte["frames"].as_u64().unwrap_or_default() as u32),
+            Some(report.frames),
             None,
-            Some(format!(
-                "{state}：{} 帧",
-                matte["frames"].as_u64().unwrap_or_default()
-            )),
+            Some(format!("{state}：{} 帧", report.frames)),
         );
         segments.insert(
             "matte".into(),
             json!({
                 "state": state,
-                "frames": matte["frames"],
-                "elapsed_sec": matte["elapsed_sec"],
+                "frames": report.frames,
+                "elapsed_sec": report.elapsed_sec,
             }),
         );
     } else {
@@ -356,8 +396,8 @@ pub fn generate(
 
     // 4. 渲染成片
     emit(sink, project_id, "render", "start", None, None, None);
-    let rendered = match render::render_locked(data_dir, project_id) {
-        Ok(value) => value,
+    let rendered = match render::render_locked_with(data_dir, project_id, runtime) {
+        Ok(report) => report,
         Err(err) => {
             emit(
                 sink,
@@ -385,18 +425,15 @@ pub fn generate(
         "done",
         None,
         None,
-        Some(format!(
-            "{:.1} 秒成片",
-            rendered["total_sec"].as_f64().unwrap_or_default()
-        )),
+        Some(format!("{:.1} 秒成片", rendered.summary.total_sec)),
     );
     segments.insert(
         "render".into(),
         json!({
             "state": "done",
-            "pip": rendered["pip"]["source"],
-            "total_sec": rendered["total_sec"],
-            "skipped": rendered["skipped"],
+            "pip": rendered.summary.pip_source,
+            "total_sec": rendered.summary.total_sec,
+            "skipped": rendered.summary.skipped,
         }),
     );
 
@@ -409,7 +446,7 @@ pub fn generate(
         "fallbacks": fallbacks,
         "output_path": OUTPUT_MP4,
         "output_abs": project_dir.join(OUTPUT_MP4).display().to_string(),
-        "total_sec": timeline["total_sec"],
+        "total_sec": timeline.summary.total_sec,
         "next": "成片已生成：预览确认后下载 MP4",
     }))
 }

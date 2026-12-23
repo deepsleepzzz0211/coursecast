@@ -27,8 +27,8 @@
 //! synthesize call builds its own single-thread tokio runtime and blocks on it.
 
 use crate::error::{Error, Result};
+use crate::runtime::RuntimeConfig;
 use crate::tts::{TtsEngine, TtsRequest};
-use crate::{ffmpeg, wav};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -146,6 +146,8 @@ pub struct EdgeEngine {
     endpoint: String,
     connect_timeout: Duration,
     total_timeout: Duration,
+    /// Runtime paths (temp dir + ffmpeg binary) used by the mp3 → wav ingest step.
+    runtime: RuntimeConfig,
     /// Seconds added to the local clock after a 403 with a server `Date` (edge-tts
     /// DRM clock-skew correction). Shared across pages of one engine instance.
     skew_seconds: Arc<AtomicI64>,
@@ -159,6 +161,7 @@ impl EdgeEngine {
             endpoint: DEFAULT_WSS_URL.to_string(),
             connect_timeout: CONNECT_TIMEOUT,
             total_timeout: TOTAL_TIMEOUT,
+            runtime: RuntimeConfig::default(),
             skew_seconds: Arc::new(AtomicI64::new(0)),
         }
     }
@@ -191,25 +194,23 @@ impl EdgeEngine {
     /// Construction never touches the network, so this level is always available to
     /// the fallback chain.
     pub fn from_env() -> Result<Self> {
-        let voice = match std::env::var("CC_EDGE_VOICE") {
-            Ok(v) => EdgeVoice::parse(&v)?,
-            Err(std::env::VarError::NotPresent) => EdgeVoice::Xiaoxiao,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                return Err(Error::InvalidArgument(format!(
-                    "CC_EDGE_VOICE is not valid unicode: {v:?}"
-                )));
-            }
+        Self::from_runtime(&RuntimeConfig::from_env())
+    }
+
+    /// Registry constructor from an explicit runtime configuration.
+    pub fn from_runtime(runtime: &RuntimeConfig) -> Result<Self> {
+        let voice = runtime.edge_voice()?;
+        let engine = match runtime.edge_endpoint()? {
+            Some(endpoint) => EdgeEngine::with_voice(voice).with_endpoint(endpoint),
+            None => EdgeEngine::with_voice(voice),
         };
-        let engine = match std::env::var("CC_EDGE_ENDPOINT") {
-            Ok(endpoint) => EdgeEngine::with_voice(voice).with_endpoint(endpoint),
-            Err(std::env::VarError::NotPresent) => EdgeEngine::with_voice(voice),
-            Err(std::env::VarError::NotUnicode(v)) => {
-                return Err(Error::InvalidArgument(format!(
-                    "CC_EDGE_ENDPOINT is not valid unicode: {v:?}"
-                )));
-            }
-        };
-        Ok(engine)
+        Ok(engine.with_runtime(runtime))
+    }
+
+    /// Replace the runtime paths (temp dir + ffmpeg binary) of this engine.
+    pub fn with_runtime(mut self, runtime: &RuntimeConfig) -> Self {
+        self.runtime = runtime.clone();
+        self
     }
 
     /// The upgrade URL: the endpoint plus the auth params of the reference protocol
@@ -392,34 +393,14 @@ impl EdgeEngine {
             })?
     }
 
-    /// mp3 stream → pipeline wav via the shared ffmpeg ingest path (private temp files
-    /// only — the sanctioned SAPI-style exception to the no-filesystem engine rule —
-    /// removed on every path).
+    /// mp3 stream → pipeline wav through the shared audio-finish module (bytes in,
+    /// validated bytes out; private temp files live in the runtime temp dir).
     fn mp3_to_pipeline_wav(&self, mp3: &[u8]) -> Result<Vec<u8>> {
-        let id = uuid::Uuid::new_v4().simple();
-        let src = std::env::temp_dir().join(format!("cc-edge-{id}.mp3"));
-        let dest = std::env::temp_dir().join(format!("cc-edge-{id}.wav"));
-        let result = (|| {
-            std::fs::write(&src, mp3)
-                .map_err(|e| failure(format!("cannot write temp mp3: {e}")))?;
-            ffmpeg::normalize_to_tts_wav(&src, &dest)?;
-            let bytes = std::fs::read(&dest)
-                .map_err(|e| failure(format!("normalized wav missing: {e}")))?;
-            let info = wav::parse_wav(&bytes)?;
-            if (info.sample_rate, info.channels, info.bits_per_sample)
-                != (wav::TTS_SAMPLE_RATE, 1, 16)
-            {
-                // defensive: ffmpeg was told exactly this; a mismatch means a broken build
-                return Err(failure(format!(
-                    "ffmpeg produced {} Hz / {} ch / {} bit, expected 24000 Hz / 1 ch / 16 bit",
-                    info.sample_rate, info.channels, info.bits_per_sample
-                )));
-            }
-            Ok(bytes)
-        })();
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dest);
-        result
+        crate::audio_finish::finish(
+            &self.runtime,
+            crate::audio_finish::AudioPayload::with_extension(mp3, "mp3"),
+            crate::audio_finish::FinishOption::PipelineWav,
+        )
     }
 }
 
@@ -434,8 +415,12 @@ impl TtsEngine for EdgeEngine {
         "edge"
     }
 
-    fn model(&self) -> &'static str {
-        self.voice.neural_name()
+    fn kind(&self) -> crate::tts::TtsEngineKind {
+        crate::tts::TtsEngineKind::Edge
+    }
+
+    fn model(&self) -> String {
+        self.voice.neural_name().to_string()
     }
 
     fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
@@ -520,10 +505,8 @@ fn words_le4_even(data: &[u8]) -> Vec<u32> {
     let pad_len = (4 - (data.len() % 4)) % 4;
     let full_len = data.len() - (data.len() % 4);
     let mut words = Vec::with_capacity((data.len() + pad_len) / 4 + 1);
-    for chunk in data[..full_len].chunks_exact(4) {
-        words.push(u32::from_le_bytes(
-            chunk.try_into().expect("chunks_exact(4) yields four bytes"),
-        ));
+    for chunk in data[..full_len].as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(*chunk));
     }
     if pad_len > 0 {
         let mut tail = [0u8; 4];

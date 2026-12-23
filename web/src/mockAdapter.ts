@@ -2,7 +2,7 @@
 //! mockFixtures and every long-running command replays a canned progress-event script.
 //! It owns no stage, invalidation or consent state: the same command always answers the
 //! same way, so browser preview can never become a second domain implementation.
-import type { ProgressEvent } from "./types";
+import type { ProgressEvent, ZonosModelProgressEvent } from "./types";
 import {
   MOCK_GENERATE_CARD_EVENTS,
   MOCK_GENERATE_EVENTS,
@@ -13,7 +13,15 @@ import {
   MOCK_REF_AUDIO,
   MOCK_SCRIPT_PAGES,
   MOCK_SLIDES,
+  MOCK_VOICE_CATALOG,
+  MOCK_VOICE_PREVIEW_TEXT,
+  MOCK_ZONOS_MODEL_NOT_READY,
+  MOCK_ZONOS_MODEL_PREPARE_EVENTS,
+  MOCK_ZONOS_MODEL_PREPARE_FAILED_EVENTS,
+  MOCK_ZONOS_MODEL_PREPARE_FAILURE,
+  MOCK_ZONOS_MODEL_READY,
   mockMattePreview,
+  mockReferenceSample,
   mockWavDataUrl,
   type MockProgressStep,
 } from "./mockFixtures";
@@ -23,6 +31,30 @@ const mockProgressListeners = new Set<(ev: ProgressEvent) => void>();
 export function subscribeMockProgress(cb: (ev: ProgressEvent) => void): () => void {
   mockProgressListeners.add(cb);
   return () => mockProgressListeners.delete(cb);
+}
+
+const mockZonosModelListeners = new Set<(ev: ZonosModelProgressEvent) => void>();
+
+// `?mockZonosModelFail=1` makes the first prepare replay the failure fixture so
+// the browser preview can exercise failure + retry; the retry then succeeds.
+let mockZonosModelFailOnce =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("mockZonosModelFail") === "1";
+
+export function subscribeMockZonosModelProgress(
+  cb: (ev: ZonosModelProgressEvent) => void,
+): () => void {
+  mockZonosModelListeners.add(cb);
+  return () => mockZonosModelListeners.delete(cb);
+}
+
+async function replayZonosModelPrepare(
+  steps: Array<{ delay_ms: number; event: ZonosModelProgressEvent }>,
+) {
+  for (const step of steps) {
+    await sleep(step.delay_ms);
+    mockZonosModelListeners.forEach((cb) => cb(step.event));
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -119,21 +151,51 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
       return { ok: true, project_id: id(), stage: MOCK_PROJECT.stage, missing: [] } as T;
 
     // ---- Step 4 配置声音 ----------------------------------------------------
+    case "voice_catalog":
+      return { ...MOCK_VOICE_CATALOG } as T;
     case "voice_configure": {
       const hasKey = !!args?.apiKey;
       const hasAudio = !!args?.audioPath;
-      const hasPreference = !!args?.engine || !!args?.edgeVoice;
+      const hasPreference =
+        !!args?.engine ||
+        !!args?.edgeVoice ||
+        !!args?.zonosMode ||
+        !!args?.zonosVoice ||
+        !!args?.zonosLanguage;
       if (!hasKey && !hasAudio && !hasPreference) {
         fail("invalid_argument", "voice_configure 需要 API Key、参考音频或配音方式至少其一");
       }
+      const defaults = MOCK_VOICE_CATALOG.defaults;
+      const requestedVoice = MOCK_VOICE_CATALOG.voices.find((v) => v.id === args?.zonosVoice);
+      const requestedLanguage = MOCK_VOICE_CATALOG.languages.find(
+        (l) => l.id === args?.zonosLanguage,
+      );
+      const language = requestedVoice
+        ? (MOCK_VOICE_CATALOG.languages.find((l) => l.id === requestedVoice.language) ?? requestedLanguage)
+        : requestedLanguage;
+      const resolvedLanguage = language ?? MOCK_VOICE_CATALOG.languages[0];
+      const engine =
+        args?.engine === "zonos" || args?.engine === "edge" || args?.engine === "mimo"
+          ? args.engine
+          : defaults.engine;
+      const edgeVoice = MOCK_VOICE_CATALOG.edge_voices.some((e) => e.id === args?.edgeVoice)
+        ? args.edgeVoice
+        : defaults.edge_voice;
+      const zonosMode =
+        args?.zonosMode === "clone" || args?.zonosMode === "preset"
+          ? args.zonosMode
+          : defaults.zonos_mode;
       return {
         ok: true,
         api_key_stored: hasKey,
         audio: hasAudio ? MOCK_REF_AUDIO : null,
         consent: true,
         tts: {
-          engine: args?.engine === "edge" ? "edge" : "mimo",
-          edge_voice: args?.edgeVoice === "yunxi" ? "yunxi" : "xiaoxiao",
+          engine,
+          edge_voice: edgeVoice,
+          zonos_mode: zonosMode,
+          zonos_voice: requestedVoice ? requestedVoice.id : resolvedLanguage.default_voice,
+          zonos_language: resolvedLanguage.id,
         },
       } as T;
     }
@@ -143,13 +205,20 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
         has_key: false,
         ref_audio: MOCK_REF_AUDIO,
         consent: true,
-        tts: { engine: "mimo", edge_voice: "xiaoxiao" },
+        tts: { ...MOCK_VOICE_CATALOG.defaults },
       } as T;
+    case "voice_reference_sample": {
+      const voice = MOCK_VOICE_CATALOG.voices.find((v) => v.id === String(args?.voice || ""));
+      if (!voice) {
+        fail("invalid_argument", "voice_reference_sample 需要目录中的预置音色 voice");
+      }
+      return mockReferenceSample(voice.id, voice.language) as T;
+    }
     case "voice_preview":
       await sleep(900);
       return {
         ok: true,
-        text: "大家好，欢迎来到我的课程，这就是我克隆出来的声音。",
+        text: MOCK_VOICE_PREVIEW_TEXT,
         path_abs: mockWavDataUrl(),
         duration_sec: 2.0,
         sample_rate: 24000,
@@ -159,6 +228,22 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, any>): Pr
       return { ok: true, granted: true } as T;
     case "voice_consent_set":
       return { ok: true, granted: !!args?.granted } as T;
+    case "zonos_model_status":
+      return {
+        ...(args?.ready ? MOCK_ZONOS_MODEL_READY : MOCK_ZONOS_MODEL_NOT_READY),
+      } as T;
+    case "zonos_model_prepare": {
+      const queryFailure = mockZonosModelFailOnce;
+      if (queryFailure) mockZonosModelFailOnce = false;
+      const simulateFailure = !!args?.simulateFailure || queryFailure;
+      await replayZonosModelPrepare(
+        simulateFailure
+          ? MOCK_ZONOS_MODEL_PREPARE_FAILED_EVENTS
+          : MOCK_ZONOS_MODEL_PREPARE_EVENTS,
+      );
+      if (simulateFailure) throw MOCK_ZONOS_MODEL_PREPARE_FAILURE;
+      return { ...MOCK_ZONOS_MODEL_READY } as T;
+    }
 
     // ---- Step 5 出镜视频 ----------------------------------------------------
     case "person_video_set": {

@@ -106,6 +106,15 @@ pub struct TimelineSummary {
 /// Run the timeline stage: measure per-page audio, write concat.txt + voice_full.wav,
 /// record the fingerprint in project.json. Caller must hold the project lock.
 pub fn run_locked(project: &mut Project, dir: &Path) -> Result<TimelineSummary> {
+    run_locked_with(project, dir, &crate::runtime::RuntimeConfig::from_env())
+}
+
+/// Like [`run_locked`], spawning the runtime's ffmpeg binary.
+pub fn run_locked_with(
+    project: &mut Project,
+    dir: &Path,
+    runtime: &crate::runtime::RuntimeConfig,
+) -> Result<TimelineSummary> {
     // 1. discover per-page audio: contiguous slide_NNN.wav from 001
     let mut durations = Vec::new();
     let mut page = 1u32;
@@ -150,7 +159,7 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<TimelineSummary> 
     // fingerprints, and the landed artifacts must be intact. On skip nothing re-runs,
     // not even the ffmpeg audio concat (断点续跑: 已完成阶段不重跑).
     let fp = fingerprint(&durations);
-    let tts_keys: Vec<String> = (1..=n as u32).map(|p| format!("tts:{p}")).collect();
+    let tts_keys: Vec<String> = (1..=n as u32).map(crate::tts::page_stage_key).collect();
     let tts_refs: Vec<&str> = tts_keys.iter().map(String::as_str).collect();
     if stage::verify(
         project,
@@ -184,15 +193,16 @@ pub fn run_locked(project: &mut Project, dir: &Path) -> Result<TimelineSummary> 
 
     // 4. voice_full.wav: single ffmpeg call, pages joined by g silence, end fade
     let args = build_audio_args(dir, &plan);
-    ffmpeg::run(&args)?;
+    ffmpeg::run_with(runtime, &args)?;
 
     // 5. fingerprint + stage record into project.json. depends_on binds the track to the
     //    per-page tts fingerprints it was built from (PRD §6.6.1) — a page re-synthesized
     //    later mismatches here and invalidates the track (ticket 10 失效传播).
     let mut depends_on = BTreeMap::new();
     for p in 1..=n as u32 {
-        if let Some(record) = project.stages.get(&format!("tts:{p}")) {
-            depends_on.insert(format!("tts:{p}"), record.input_fingerprint.clone());
+        let key = crate::tts::page_stage_key(p);
+        if let Some(record) = project.stages.get(&key) {
+            depends_on.insert(key, record.input_fingerprint.clone());
         }
     }
     let outputs = vec![

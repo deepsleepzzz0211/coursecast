@@ -772,18 +772,46 @@ fn render_without_matte_wraps_the_original_video_in_a_card() {
 }
 
 #[test]
-fn render_errors_are_structured_for_missing_inputs_and_illegal_state() {
-    // no person input at all
+fn render_without_person_input_produces_slides_only_film() {
+    // no person input at all: the film is slides + voice only (`pip: none`), no error
     let tmp = tempfile::tempdir().unwrap();
     let (id, dir) = create_project(tmp.path());
     setup_pages(&dir);
     run_timeline(tmp.path(), &id);
     set_stage(&dir, "tts_done");
     let (out, v) = run_render(tmp.path(), &id);
-    assert!(!out.status.success());
-    assert_eq!(v["ok"], false);
-    assert_eq!(v["error"]["code"], "person_missing");
+    assert!(
+        out.status.success(),
+        "render without a person input must succeed: {v}"
+    );
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["pip"]["source"], "none");
+    assert_eq!(v["pip"]["input"], "");
+    let mp4 = dir.join("output/final.mp4");
+    assert!(
+        mp4.is_file(),
+        "slides-only film must land at output/final.mp4"
+    );
+    let frame = grab_frame(&mp4, 0.5);
+    assert!(
+        is_grayish(px(&frame, W / 2, H / 2)),
+        "center of the frame must be the slide itself: {:?}",
+        px(&frame, W / 2, H / 2)
+    );
+    assert!(
+        !(0..H)
+            .step_by(4)
+            .any(|y| (0..W).step_by(4).any(|x| is_red(px(&frame, x, y)))),
+        "no person pixels may appear in a slides-only film"
+    );
+    // a second render is a certified skip (fingerprint includes the person mode)
+    let (out, v) = run_render(tmp.path(), &id);
+    assert!(out.status.success(), "{v}");
+    assert_eq!(v["skipped"], true);
+}
 
+#[test]
+fn render_errors_are_structured_for_missing_inputs_and_illegal_state() {
     // no timeline record: render ensures the track from the audio/slides
     let tmp = tempfile::tempdir().unwrap();
     let (id, dir) = ready_project(tmp.path());

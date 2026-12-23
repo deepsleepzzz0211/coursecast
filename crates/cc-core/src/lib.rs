@@ -1,6 +1,7 @@
 //! cc-core: CourseCast business core. No UI, no protocol — the CLI / MCP / Tauri shells
 //! are thin wrappers over this crate (spec "Cargo workspace 四 crate").
 
+pub mod audio_finish;
 pub mod cleanup;
 pub mod command;
 pub mod consent;
@@ -20,10 +21,15 @@ pub mod slide;
 pub mod stage;
 pub mod state;
 pub mod status;
+pub mod text;
 pub mod timeline;
 pub mod tts;
 pub mod voice;
+pub mod voice_chain;
 pub mod wav;
+pub mod zonos;
+pub mod zonos_model;
+pub mod zonos_server;
 
 pub use cleanup::{clean_artifacts, CleanReport, CLEAN_STAGES};
 pub use consent::{
@@ -34,8 +40,8 @@ pub use edge::{EdgeEngine, EdgeVoice};
 pub use error::{Error, Result};
 pub use lock::ProjectLock;
 pub use matte::{
-    fingerprint as matte_fingerprint, run_matte_locked, FakeMatteEngine, MatteEngine, RvmEngine,
-    DEFAULT_MODEL_REL,
+    fingerprint as matte_fingerprint, run_matte_locked, run_matte_locked_with,
+    run_matte_preview_locked_with, FakeMatteEngine, MatteEngine, RvmEngine, DEFAULT_MODEL_REL,
 };
 pub use mimo::MimoEngine;
 pub use project::{
@@ -45,12 +51,14 @@ pub use project::{
 pub use project::{TtsPreference, VoiceEngine};
 pub use sapi::SapiEngine;
 pub use slide::{
-    run_slide_render, run_slide_render_locked, SlideRenderOutcome, SLIDES_DIR, TARGET_WIDTH,
+    run_slide_render, run_slide_render_locked, run_slide_render_locked_with, run_slide_render_with,
+    SlideRenderOutcome, SLIDES_DIR, TARGET_WIDTH,
 };
 pub use state::{is_legal_edge, FailedInfo, Stage, EDGES};
 pub use status::{compute_status, InputStatus, StatusReport};
 pub use tts::{
-    build_fallback_chain, build_fallback_chain_with_voice, synthesize_pages,
-    synthesize_pages_locked, FakeTtsEngine, FallbackChain, PageArtifact, PageFailure,
+    synthesize_pages, synthesize_pages_locked, FakeTtsEngine, PageArtifact, PageFailure,
     SynthesisOptions, SynthesisReport, TtsEngine, TtsEngineKind, TtsRequest,
 };
+pub use voice_chain::{ChainPolicy, FallbackChain};
+pub use zonos::{ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice};

@@ -5,6 +5,8 @@
 
 use cc_core::{SapiEngine, TtsEngine, TtsRequest};
 
+mod common;
+
 fn request(text: &str) -> TtsRequest {
     TtsRequest {
         text: text.to_string(),
@@ -15,10 +17,13 @@ fn request(text: &str) -> TtsRequest {
 }
 
 #[test]
-fn sapi_synthesizes_chinese_text_into_a_playable_24k_mono_wav() {
+fn sapi_synthesizes_text_into_a_playable_24k_mono_wav() {
     let engine = SapiEngine::new();
     let bytes = engine
-        .synthesize(&request("你好，这是 CourseCast 的 SAPI 兜底语音测试。"))
+        .synthesize(&request(common::sapi_text(
+            "你好，这是 CourseCast 的 SAPI 兜底语音测试。",
+            "Hello, this is the CourseCast SAPI fallback voice test.",
+        )))
         .unwrap();
 
     // playable per the pipeline contract: parseable container, real speech duration
@@ -39,7 +44,10 @@ fn sapi_text_with_quotes_and_dollar_signs_is_read_literally_not_executed() {
     // command as a single-quoted literal — quotes/dollars must never break out
     let engine = SapiEngine::new();
     let bytes = engine
-        .synthesize(&request("单引号'与分号;与$env:PATH按字面处理，不执行。"))
+        .synthesize(&request(common::sapi_text(
+            "单引号'与分号;与$env:PATH按字面处理，不执行。",
+            "Single quote ' and semicolon ; and $env:PATH stay literal, not executed.",
+        )))
         .unwrap();
     let info = cc_core::wav::parse_wav(&bytes).unwrap();
     assert_eq!(

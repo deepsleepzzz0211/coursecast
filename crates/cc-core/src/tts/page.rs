@@ -35,9 +35,10 @@ struct FingerprintInput<'a> {
 }
 
 fn page_fingerprint(engine: &dyn TtsEngine, request: &TtsRequest, ref_hash: &str) -> String {
+    let model = engine.model();
     let input = FingerprintInput {
         engine: engine.name(),
-        model: engine.model(),
+        model: &model,
         text: &request.text,
         reference_audio_sha256: ref_hash,
         style: request.style.as_deref(),
@@ -72,7 +73,7 @@ fn artifact_rel_path(page: u32) -> String {
 }
 
 fn page_key(page: u32) -> String {
-    format!("tts:{page}")
+    crate::tts::page_stage_key(page)
 }
 
 /// A page whose (re)synthesis failed must not leave its previous artifact or success
@@ -134,13 +135,18 @@ fn synthesize_with_retry(
                 "第 {page} 页重试前检测到已落盘产物 {artifact_rel}，但无法确认其对应本次输入；重试可能重复计费"
             ));
         }
-        match call_with_timeout(engine, request, options.page_timeout) {
+        let timeout = engine.page_timeout(options.page_timeout, request);
+        match call_with_timeout(engine, request, timeout) {
             Ok(bytes) => return Ok(bytes),
             // auth failure never heals within a run — retrying would only repeat the 401
             Err(err @ Error::TtsUnauthorized { .. }) => return Err(err),
             // a 403 block is deterministic inside the token window; the engine already
             // did its one jittered clock-skew retry, the request layer must not hammer it
             Err(err @ Error::EngineBlocked { .. }) => return Err(err),
+            // missing local setup (e.g. clone reference audio) cannot heal by retrying
+            Err(err @ (Error::InvalidArgument(_) | Error::ModelNotReady { .. })) => {
+                return Err(err);
+            }
             Err(err) => last_err = Some(err),
         }
     }
@@ -424,8 +430,20 @@ impl<'a> PageSynthesis<'a> {
                 }
                 Err(err) => {
                     let is_auth = matches!(err, Error::TtsUnauthorized { .. });
+                    // A local setup precondition (missing clone reference audio, not-ready
+                    // model) is not a service failure: refuse instead of falling back to
+                    // another voice, and leave no partial artifact behind.
+                    let is_precondition =
+                        matches!(err, Error::InvalidArgument(_) | Error::ModelNotReady { .. });
                     let had_next = self.live.len() > 1;
                     attempts.push(format!("{}: {}", engine.name(), err));
+                    if is_precondition {
+                        project.fallbacks = self.fallbacks.clone();
+                        drop_stale_page(project, self.dir, page)?;
+                        project.fail(err.to_string())?;
+                        save_project(project, self.dir)?;
+                        return Ok(PageOutcome::Fatal(err));
+                    }
                     if had_next {
                         // slide down (ticket 06): the next level takes over, the slide is
                         // recorded for project.json and the CLI JSON hint field
@@ -547,8 +565,8 @@ mod tests {
             "flaky"
         }
 
-        fn model(&self) -> &'static str {
-            "flaky-once"
+        fn model(&self) -> String {
+            "flaky-once".to_string()
         }
 
         fn synthesize(&self, request: &TtsRequest) -> Result<Vec<u8>> {
@@ -713,5 +731,49 @@ mod tests {
         ));
         assert_eq!(project.stage, Stage::TtsRunning);
         assert!(synthesis.entered_running());
+    }
+
+    struct SlowScaledEngine;
+
+    impl TtsEngine for SlowScaledEngine {
+        fn name(&self) -> &'static str {
+            "slow-scaled"
+        }
+
+        fn model(&self) -> String {
+            "slow-scaled".to_string()
+        }
+
+        fn synthesize(&self, _request: &TtsRequest) -> Result<Vec<u8>> {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            Ok(crate::wav::encode_mono_pcm16(24_000, &vec![0i16; 24_000]))
+        }
+
+        fn page_timeout(
+            &self,
+            configured: std::time::Duration,
+            _request: &TtsRequest,
+        ) -> std::time::Duration {
+            configured * 10
+        }
+    }
+
+    #[test]
+    fn engine_page_timeout_scaling_extends_the_request_layer_deadline() {
+        let (_data, mut project, dir) = project_at(Stage::Parsed);
+        let options = SynthesisOptions {
+            page_timeout: std::time::Duration::from_millis(20),
+            max_attempts: 1,
+        };
+        let chain: Vec<Arc<dyn TtsEngine>> = vec![Arc::new(SlowScaledEngine)];
+        let ref_path = dir.join("source/voice_ref.wav");
+        let mut synthesis = PageSynthesis::new(&dir, &options, &ref_path, "none", &chain, vec![]);
+
+        assert!(matches!(
+            synthesis
+                .synthesize(&mut project, 1, "slow but scaled")
+                .unwrap(),
+            PageOutcome::Generated(_)
+        ));
     }
 }

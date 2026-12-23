@@ -6,6 +6,13 @@
       "../../packaging/stage/rvm_mobilenetv3_fp32.onnx": "rvm_mobilenetv3_fp32.onnx",
       "../../packaging/stage/pdfium.dll": "pdfium.dll",
       "../../packaging/stage/cc-cli.exe": "cc-cli.exe",
+      "../../packaging/stage/zonos3-server.exe": "zonos3-server.exe",
+      "../../packaging/stage/ggml-base.dll": "ggml-base.dll",
+      "../../packaging/stage/ggml-cpu.dll": "ggml-cpu.dll",
+      "../../packaging/stage/ggml.dll": "ggml.dll",
+      "../../packaging/stage/ZONOS3-LICENSE": "ZONOS3-LICENSE",
+      "../../packaging/stage/ZONOS3-NOTICE": "ZONOS3-NOTICE",
+      "../../packaging/stage/ZONOS3-LICENSES/": "ZONOS3-LICENSES/",
       "../../packaging/stage/LICENSE": "LICENSE",
       "../../packaging/stage/SOURCE-OFFER.txt": "SOURCE-OFFER.txt"
     }

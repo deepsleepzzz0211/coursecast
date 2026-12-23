@@ -4,7 +4,9 @@
 use crate::command::progress::{emit, ProgressSink};
 use crate::error::{Error, Result};
 use crate::matte::{self, MatteEngine, MatteReport};
+use crate::runtime::RuntimeConfig;
 use crate::{load_project, ProjectLock};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,24 +49,57 @@ pub fn video_set(data_dir: &Path, project_id: &str, source_path: &str) -> Result
     }))
 }
 
-fn matte_json(project_id: &str, dir: &Path, report: &MatteReport, next: String) -> Value {
-    json!({
-        "ok": true,
-        "project_id": project_id,
-        "stage": report.stage,
-        "skipped": report.skipped,
-        "frames": report.frames,
-        "width": report.width,
-        "height": report.height,
-        "fps": report.fps,
-        "elapsed_sec": report.elapsed_sec,
-        "fingerprint": report.fingerprint,
-        "artifacts": report.artifacts.clone(),
-        "preview": report.preview.clone(),
-        "preview_abs": dir.join(matte::PREVIEW_PNG).display().to_string(),
-        "alpha_abs": dir.join(matte::ALPHA_MOV).display().to_string(),
-        "next": next,
-    })
+/// Typed matte command report: the stage's `MatteReport` plus the project facts the
+/// shells serialize into the canonical `{ok,...}` envelope.
+#[derive(Debug, Clone)]
+pub struct MatteCommandReport {
+    pub project_id: String,
+    pub report: MatteReport,
+    pub preview_abs: String,
+    pub alpha_abs: String,
+    pub next: String,
+}
+
+impl MatteCommandReport {
+    fn new(project_id: &str, dir: &Path, report: MatteReport, next: String) -> Self {
+        MatteCommandReport {
+            project_id: project_id.to_string(),
+            preview_abs: dir.join(matte::PREVIEW_PNG).display().to_string(),
+            alpha_abs: dir.join(matte::ALPHA_MOV).display().to_string(),
+            report,
+            next,
+        }
+    }
+
+    /// Canonical `{ok:true,...}` envelope (field set unchanged from the JSON contract).
+    pub fn envelope(&self) -> Value {
+        json!({
+            "ok": true,
+            "project_id": self.project_id,
+            "stage": self.report.stage,
+            "skipped": self.report.skipped,
+            "frames": self.report.frames,
+            "width": self.report.width,
+            "height": self.report.height,
+            "fps": self.report.fps,
+            "elapsed_sec": self.report.elapsed_sec,
+            "fingerprint": self.report.fingerprint,
+            "artifacts": self.report.artifacts,
+            "preview": self.report.preview,
+            "preview_abs": self.preview_abs,
+            "alpha_abs": self.alpha_abs,
+            "next": self.next,
+        })
+    }
+}
+
+impl Serialize for MatteCommandReport {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.envelope().serialize(serializer)
+    }
 }
 
 /// Full matte stage: legal from tts_done / failed / matte_done / matte_running.
@@ -74,10 +109,29 @@ pub fn matte(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
     sink: Option<&ProgressSink>,
-) -> Result<Value> {
+) -> Result<MatteCommandReport> {
+    matte_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`matte`], spawning ffmpeg from an explicit runtime configuration.
+pub fn matte_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<MatteCommandReport> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
-    matte_locked(data_dir, project_id, engine, model_path, sink)
+    matte_locked_with(data_dir, project_id, engine, model_path, sink, runtime)
 }
 
 /// Lock-held form used by the generate orchestration. Caller must hold the lock.
@@ -87,10 +141,29 @@ pub fn matte_locked(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
     sink: Option<&ProgressSink>,
-) -> Result<Value> {
+) -> Result<MatteCommandReport> {
+    matte_locked_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Lock-held matte form with an explicit runtime configuration.
+pub fn matte_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<MatteCommandReport> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
     emit(sink, project_id, "matte", "start", None, None, None);
-    match matte::run_matte_locked(&mut project, &dir, engine, model_path) {
+    match matte::run_matte_locked_with(&mut project, &dir, engine, model_path, runtime) {
         Ok(report) => {
             let state = if report.skipped { "skipped" } else { "done" };
             emit(
@@ -102,7 +175,8 @@ pub fn matte_locked(
                 None,
                 Some(format!("{state}：{} 帧", report.frames)),
             );
-            Ok(matte_json(project_id, &dir, &report, report.next.clone()))
+            let next = report.next.clone();
+            Ok(MatteCommandReport::new(project_id, &dir, report, next))
         }
         Err(err) => {
             emit(
@@ -127,10 +201,29 @@ pub fn matte_preview(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
     sink: Option<&ProgressSink>,
-) -> Result<Value> {
+) -> Result<MatteCommandReport> {
+    matte_preview_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Like [`matte_preview`], spawning ffmpeg from an explicit runtime configuration.
+pub fn matte_preview_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<MatteCommandReport> {
     let (_, dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&dir)?;
-    matte_preview_locked(data_dir, project_id, engine, model_path, sink)
+    matte_preview_locked_with(data_dir, project_id, engine, model_path, sink, runtime)
 }
 
 /// Lock-held preview form. Caller must hold the project lock.
@@ -140,10 +233,29 @@ pub fn matte_preview_locked(
     engine: &mut dyn MatteEngine,
     model_path: &Path,
     sink: Option<&ProgressSink>,
-) -> Result<Value> {
+) -> Result<MatteCommandReport> {
+    matte_preview_locked_with(
+        data_dir,
+        project_id,
+        engine,
+        model_path,
+        sink,
+        &RuntimeConfig::from_env(),
+    )
+}
+
+/// Lock-held preview form with an explicit runtime configuration.
+pub fn matte_preview_locked_with(
+    data_dir: &Path,
+    project_id: &str,
+    engine: &mut dyn MatteEngine,
+    model_path: &Path,
+    sink: Option<&ProgressSink>,
+    runtime: &RuntimeConfig,
+) -> Result<MatteCommandReport> {
     let (mut project, dir) = load_project(data_dir, project_id)?;
     emit(sink, project_id, "matte", "start", None, None, None);
-    match matte::run_matte_preview_locked(&mut project, &dir, engine, model_path) {
+    match matte::run_matte_preview_locked_with(&mut project, &dir, engine, model_path, runtime) {
         Ok(report) => {
             let state = if report.skipped { "skipped" } else { "done" };
             emit(
@@ -155,10 +267,10 @@ pub fn matte_preview_locked(
                 None,
                 Some(format!("{state}：{} 帧", report.frames)),
             );
-            Ok(matte_json(
+            Ok(MatteCommandReport::new(
                 project_id,
                 &dir,
-                &report,
+                report,
                 "检查边缘无误后进入下一步；失败或跳过将在生成时用卡片兜底".to_string(),
             ))
         }
@@ -229,6 +341,55 @@ mod tests {
     use super::*;
     use crate::project::create_project;
     use tempfile::TempDir;
+
+    #[test]
+    fn matte_report_serializes_the_canonical_envelope_field_set() {
+        let report = MatteReport {
+            skipped: false,
+            frames: 30,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            elapsed_sec: 1.5,
+            fingerprint: "sha256:abc".into(),
+            artifacts: Vec::new(),
+            preview: matte::PREVIEW_PNG.to_string(),
+            stage: crate::Stage::MatteDone,
+            next: "next".into(),
+        };
+        let command = MatteCommandReport::new("p1", Path::new("D:/proj/p1"), report, "next".into());
+        let envelope = serde_json::to_value(&command).unwrap();
+        let mut keys: Vec<&str> = envelope
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "alpha_abs",
+                "artifacts",
+                "elapsed_sec",
+                "fingerprint",
+                "fps",
+                "frames",
+                "height",
+                "next",
+                "ok",
+                "preview",
+                "preview_abs",
+                "project_id",
+                "skipped",
+                "stage",
+                "width",
+            ]
+        );
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["stage"], "matte_done");
+        assert_eq!(envelope["frames"], 30);
+    }
 
     #[test]
     fn ingest_copies_a_supported_clip_and_rejects_other_extensions() {

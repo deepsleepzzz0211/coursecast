@@ -18,21 +18,25 @@ fn api_key_round_trips_through_the_credential_store() {
     use_mock_credential_store();
 
     assert_eq!(
-        cc_core::credentials::read_api_key().unwrap(),
+        cc_core::credentials::read_api_key_in(None).unwrap(),
         None,
         "nothing stored yet"
     );
 
-    cc_core::credentials::store_api_key("sk-test-key-1").unwrap();
+    cc_core::credentials::store_api_key_in(None, "sk-test-key-1").unwrap();
     assert_eq!(
-        cc_core::credentials::read_api_key().unwrap().as_deref(),
+        cc_core::credentials::read_api_key_in(None)
+            .unwrap()
+            .as_deref(),
         Some("sk-test-key-1")
     );
 
     // reconfiguring overwrites the previous key
-    cc_core::credentials::store_api_key("sk-test-key-2").unwrap();
+    cc_core::credentials::store_api_key_in(None, "sk-test-key-2").unwrap();
     assert_eq!(
-        cc_core::credentials::read_api_key().unwrap().as_deref(),
+        cc_core::credentials::read_api_key_in(None)
+            .unwrap()
+            .as_deref(),
         Some("sk-test-key-2")
     );
 }

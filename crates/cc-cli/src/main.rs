@@ -3,6 +3,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "cc-cli", about = "课影 CourseCast CLI")]
@@ -72,11 +73,12 @@ enum Cmd {
         json: bool,
     },
     /// Synthesize per-page audio into work/audio/slide_NNN.wav (TTS engine stage; the
-    /// deterministic fake engine is the default. `--engine mimo` runs the real MiMo
-    /// voiceclone client and falls back down the degradation chain (ticket 06:
-    /// MiMo → edge-tts → Windows SAPI, 无 Key/不可用时自动滑落), `--engine edge`
-    /// starts at the Edge read-aloud level (ticket 07, 非官方接口被阻断时自动滑落
-    /// 到 SAPI), `--engine sapi` asks for the offline bottom level directly)
+    /// deterministic fake engine is the default. `--engine zonos` runs the local
+    /// ZONOS3-Mini engine using the project's preset/clone preference and falls back only
+    /// to offline SAPI when the model is ready but the service fails. `--engine mimo`
+    /// runs the MiMo voiceclone client with fallback chain MiMo → edge-tts → Windows
+    /// SAPI. `--engine edge` starts at the Edge read-aloud level and falls back to SAPI.
+    /// `--engine sapi` asks for the offline bottom level directly)
     #[command(name = "voice_synthesize")]
     VoiceSynthesize {
         #[arg(long)]
@@ -84,8 +86,9 @@ enum Cmd {
         /// Page subset to synthesize, e.g. `3`, `1-5` or `1-3,7` (default: all pages)
         #[arg(long)]
         pages: Option<String>,
-        /// TTS engine: `fake` (offline default), `mimo` (voiceclone with fallback
-        /// chain), `edge` (Edge read-aloud, voice via CC_EDGE_VOICE=xiaoxiao|yunxi)
+        /// TTS engine: `fake` (offline default), `zonos` (local ZONOS3-Mini, using
+        /// the project's mode/voice/language preference), `mimo` (voiceclone with
+        /// fallback chain), `edge` (Edge read-aloud, voice via CC_EDGE_VOICE=xiaoxiao|yunxi)
         /// or `sapi` (Windows system speech)
         #[arg(long)]
         engine: Option<String>,
@@ -93,8 +96,9 @@ enum Cmd {
         json: bool,
     },
     /// Configure the voice: transcode the reference recording to 24kHz mono wav at
-    /// source/voice_ref.wav and/or store the MiMo API key in the OS credential store
-    /// (the key never appears in project.json, logs or this command's output)
+    /// source/voice_ref.wav, store the MiMo API key in the OS credential store (the key
+    /// never appears in project.json, logs or this command's output), and/or persist the
+    /// voice preference (`zonos`/`mimo`/`edge` plus ZONOS preset/clone options)
     #[command(name = "voice_configure")]
     VoiceConfigure {
         #[arg(long)]
@@ -105,17 +109,29 @@ enum Cmd {
         /// MiMo API key to store in the OS credential store
         #[arg(long)]
         api_key: Option<String>,
-        /// Voice preference: `mimo` (clone) or `edge` (preset voice)
+        /// Voice preference: `zonos` (local ZONOS3-Mini), `mimo` (clone) or `edge`
+        /// (preset voice)
         #[arg(long)]
         engine: Option<String>,
         /// Edge voice preset: `xiaoxiao` (default) or `yunxi`
         #[arg(long)]
         edge_voice: Option<String>,
+        /// ZONOS mode: `preset` (default) or `clone`
+        #[arg(long)]
+        zonos_mode: Option<String>,
+        /// ZONOS preset voice: meilin, haoran, cillian, imogen, jett, morgana,
+        /// rupert, sakura, savannah, thaddeus, willow or wyatt
+        #[arg(long)]
+        zonos_voice: Option<String>,
+        /// ZONOS language: `zh` (default) or `en`
+        #[arg(long)]
+        zonos_language: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// 《声音授权确认》: read, grant (--grant) or revoke (--revoke) the voice-clone
-    /// acknowledgement. Voice cloning (engine `mimo`) refuses to run without it.
+    /// acknowledgement. Voice cloning (engine `mimo` or ZONOS clone mode) refuses to run
+    /// without it.
     #[command(name = "voice_consent")]
     VoiceConsent {
         #[arg(long)]
@@ -126,6 +142,24 @@ enum Cmd {
         /// Revoke the acknowledgement
         #[arg(long)]
         revoke: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the canonical voice catalog (12 ZONOS presets, languages, defaults, samples)
+    #[command(name = "voice_catalog")]
+    VoiceCatalog {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the ZONOS model cache status (ready, missing and corrupt files)
+    #[command(name = "zonos_model_status")]
+    ZonosModelStatus {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly download/verify the ZONOS model cache from hf-mirror (resumable)
+    #[command(name = "zonos_model_prepare")]
+    ZonosModelPrepare {
         #[arg(long)]
         json: bool,
     },
@@ -308,11 +342,13 @@ fn output(value: &serde_json::Value, mode: OutputMode, human: impl FnOnce() -> S
 
 fn main() {
     cc_core::runtime::prepare();
+    let _zonos_shutdown = cc_core::zonos_server::ShutdownGuard::new();
     let cli = Cli::parse();
     match run(&cli) {
         Ok(line) => println!("{line}"),
         Err(err) => {
             println!("{}", json_text(&cc_core::command::error_json(&err)));
+            cc_core::zonos_server::shutdown();
             std::process::exit(1);
         }
     }
@@ -465,33 +501,28 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             }))
         }
         Cmd::Timeline { project, json } => {
-            let value = cc_core::command::render::timeline(&data_dir(cli), project)?;
+            let report = cc_core::command::render::timeline(&data_dir(cli), project)?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
                 format!(
                     "timeline: {} pages, total {:.3}s -> {}, {}",
-                    value["pages"]
-                        .as_array()
-                        .map(|a| a.len())
-                        .unwrap_or_default(),
-                    value["total_sec"].as_f64().unwrap_or_default(),
-                    value["artifacts"]["concat_txt"]
-                        .as_str()
-                        .unwrap_or_default(),
-                    value["artifacts"]["voice_full"]
-                        .as_str()
-                        .unwrap_or_default()
+                    report.summary.pages.len(),
+                    report.summary.total_sec,
+                    report.summary.concat_txt,
+                    report.summary.voice_full
                 )
             }))
         }
         Cmd::Render { project, json } => {
-            let value = cc_core::command::render::render(&data_dir(cli), project)?;
+            let report = cc_core::command::render::render(&data_dir(cli), project)?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
                 format!(
                     "render: {:.3}s -> {} (pip={}, fingerprint={})",
-                    value["total_sec"].as_f64().unwrap_or_default(),
-                    value["output_path"].as_str().unwrap_or_default(),
-                    value["pip"]["source"].as_str().unwrap_or_default(),
-                    value["fingerprint"].as_str().unwrap_or_default()
+                    report.summary.total_sec,
+                    report.summary.output_path,
+                    report.summary.pip_source,
+                    report.summary.fingerprint
                 )
             }))
         }
@@ -625,33 +656,36 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             }
             // partial failure: still report everything that landed, but fail the command
             println!("{}", output(&value, (*json).into(), summary));
+            cc_core::zonos_server::shutdown();
             std::process::exit(1);
         }
         Cmd::PersonMatte { project, json } => {
             let model = cc_core::runtime::model_path();
             let mut engine = cc_core::runtime::matte_engine()?;
-            let value = cc_core::command::person::matte(
+            let report = cc_core::command::person::matte(
                 &data_dir(cli),
                 project,
                 engine.as_mut(),
                 &model,
                 None,
             )?;
+            let value = serde_json::to_value(&report)?;
             Ok(output(&value, (*json).into(), || {
-                if value["skipped"].as_bool().unwrap_or(false) {
+                let summary = &report.report;
+                if summary.skipped {
                     return format!(
                         "person_matte: skipped (fingerprint unchanged) -> {}",
-                        value["preview"].as_str().unwrap_or_default()
+                        summary.preview
                     );
                 }
                 format!(
                     "person_matte: {} frames {}x{}@{:.0} -> {} ({:.1}s)",
-                    value["frames"].as_u64().unwrap_or_default(),
-                    value["width"].as_u64().unwrap_or_default(),
-                    value["height"].as_u64().unwrap_or_default(),
-                    value["fps"].as_f64().unwrap_or_default(),
+                    summary.frames,
+                    summary.width,
+                    summary.height,
+                    summary.fps,
                     cc_core::matte::ALPHA_MOV,
-                    value["elapsed_sec"].as_f64().unwrap_or_default()
+                    summary.elapsed_sec
                 )
             }))
         }
@@ -691,6 +725,9 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
             api_key,
             engine,
             edge_voice,
+            zonos_mode,
+            zonos_voice,
+            zonos_language,
             json,
         } => {
             let engine = engine
@@ -701,14 +738,31 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 .as_deref()
                 .map(cc_core::EdgeVoice::parse)
                 .transpose()?;
+            let zonos_mode = zonos_mode
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosMode>)
+                .transpose()?;
+            let zonos_voice = zonos_voice
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosVoice>)
+                .transpose()?;
+            let zonos_language = zonos_language
+                .as_deref()
+                .map(str::parse::<cc_core::ZonosLanguage>)
+                .transpose()?;
             let value = cc_core::command::voice::configure(
                 &data_dir(cli),
                 project,
                 api_key.as_deref(),
                 audio.as_deref(),
                 None,
-                engine,
-                edge_voice,
+                cc_core::command::voice::PreferencePatch {
+                    engine,
+                    edge_voice,
+                    zonos_mode,
+                    zonos_voice,
+                    zonos_language,
+                },
             )?;
             Ok(output(&value, (*json).into(), || {
                 let mut line = "voice_configure:".to_string();
@@ -724,11 +778,22 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 if value["api_key_stored"].as_bool().unwrap_or(false) {
                     line.push_str(" api_key=stored");
                 }
-                line.push_str(&format!(
-                    " tts={}/{}",
-                    value["tts"]["engine"].as_str().unwrap_or_default(),
-                    value["tts"]["edge_voice"].as_str().unwrap_or_default()
-                ));
+                let engine_name = value["tts"]["engine"].as_str().unwrap_or_default();
+                if engine_name == "zonos" {
+                    line.push_str(&format!(
+                        " tts={}/{}/{}/{}",
+                        engine_name,
+                        value["tts"]["zonos_mode"].as_str().unwrap_or_default(),
+                        value["tts"]["zonos_voice"].as_str().unwrap_or_default(),
+                        value["tts"]["zonos_language"].as_str().unwrap_or_default()
+                    ));
+                } else {
+                    line.push_str(&format!(
+                        " tts={}/{}",
+                        engine_name,
+                        value["tts"]["edge_voice"].as_str().unwrap_or_default()
+                    ));
+                }
                 line
             }))
         }
@@ -754,6 +819,69 @@ fn run(cli: &Cli) -> cc_core::Result<String> {
                 format!(
                     "voice_consent: granted={}",
                     value["granted"].as_bool().unwrap_or(false)
+                )
+            }))
+        }
+        Cmd::VoiceCatalog { json } => {
+            let catalog = cc_core::command::voice::catalog();
+            let value = serde_json::to_value(&catalog)?;
+            Ok(output(&value, (*json).into(), || {
+                let zh = catalog.voices.iter().filter(|v| v.language == "zh").count();
+                let en = catalog.voices.iter().filter(|v| v.language == "en").count();
+                format!(
+                    "voice_catalog: {} voices (zh {}, en {}), default {}/{}",
+                    catalog.voices.len(),
+                    zh,
+                    en,
+                    value["defaults"]["engine"].as_str().unwrap_or_default(),
+                    value["defaults"]["zonos_voice"]
+                        .as_str()
+                        .unwrap_or_default()
+                )
+            }))
+        }
+        Cmd::ZonosModelStatus { json } => {
+            let value = cc_core::command::zonos_model::status()?;
+            Ok(output(&value, (*json).into(), || {
+                format!(
+                    "zonos_model_status: ready={} missing={} corrupt={} dir={}",
+                    value["ready"].as_bool().unwrap_or(false),
+                    value["missing"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["corrupt"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["model_dir"].as_str().unwrap_or_default()
+                )
+            }))
+        }
+        Cmd::ZonosModelPrepare { json } => {
+            let sink: cc_core::zonos_model::ModelProgressSink = Arc::new(|event| {
+                if let Some(message) = &event.message {
+                    eprintln!(
+                        "zonos_model_prepare: {message} ({} / {} bytes)",
+                        event.downloaded_bytes, event.total_bytes
+                    );
+                }
+            });
+            let value = cc_core::command::zonos_model::prepare(Some(&sink))?;
+            Ok(output(&value, (*json).into(), || {
+                format!(
+                    "zonos_model_prepare: ready={} downloaded={} skipped={} bytes={} dir={}",
+                    value["ready"].as_bool().unwrap_or(false),
+                    value["downloaded"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["skipped"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or_default(),
+                    value["bytes_downloaded"].as_u64().unwrap_or_default(),
+                    value["model_dir"].as_str().unwrap_or_default()
                 )
             }))
         }

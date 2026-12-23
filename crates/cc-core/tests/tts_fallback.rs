@@ -73,8 +73,8 @@ impl TtsEngine for StubEngine {
         self.name
     }
 
-    fn model(&self) -> &'static str {
-        "stub-model"
+    fn model(&self) -> String {
+        "stub-model".to_string()
     }
 
     fn synthesize(&self, _request: &TtsRequest) -> cc_core::Result<Vec<u8>> {
@@ -127,6 +127,7 @@ fn primary_failure_slides_to_fallback_and_records_the_event() {
     let fallback = Arc::new(FakeTtsEngine::new());
 
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![primary.clone(), fallback.clone()],
         events: Vec::new(),
     };
@@ -181,6 +182,7 @@ fn unauthorized_slides_instead_of_stopping_when_a_fallback_remains() {
     let fallback = Arc::new(FakeTtsEngine::new());
 
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![primary.clone(), fallback.clone()],
         events: Vec::new(),
     };
@@ -218,6 +220,7 @@ fn all_engines_failing_yields_a_structured_page_failure_naming_every_engine() {
     let second = StubEngine::failing("sapi", "no voices installed");
 
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![first.clone(), second.clone()],
         events: Vec::new(),
     };
@@ -265,6 +268,7 @@ fn rerun_after_fallback_skips_without_calling_the_broken_primary_again_beyond_on
     let primary = StubEngine::failing("mimo", "network unreachable");
     let fallback = Arc::new(FakeTtsEngine::new());
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![primary.clone(), fallback.clone()],
         events: Vec::new(),
     };
@@ -282,6 +286,7 @@ fn rerun_after_fallback_skips_without_calling_the_broken_primary_again_beyond_on
     let primary2 = StubEngine::failing("mimo", "network unreachable");
     let fallback2 = Arc::new(FakeTtsEngine::new());
     let chain2 = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![primary2.clone(), fallback2.clone()],
         events: Vec::new(),
     };

@@ -4,6 +4,7 @@
 use crate::edge::EdgeVoice;
 use crate::error::{Error, Result};
 use crate::state::{is_legal_edge, FailedInfo, Stage};
+use crate::zonos::{ZonosConfig, ZonosLanguage, ZonosMode, ZonosVoice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,8 +35,8 @@ pub struct Project {
     /// UI 提示条 data source alongside the per-page `tool_version`s.
     #[serde(default)]
     pub fallbacks: Vec<FallbackEvent>,
-    /// App-facing voice choice: MiMo clone or Edge preset. Older project files without
-    /// this field read as the MiMo default.
+    /// App-facing voice choice: local ZONOS, MiMo clone or Edge preset. Older project
+    /// files without this field read as the MiMo default.
     #[serde(default)]
     pub tts: TtsPreference,
 }
@@ -49,15 +50,40 @@ pub enum VoiceEngine {
     Mimo,
     /// Edge read-aloud with a preset voice; no key or consent required.
     Edge,
+    /// Local ZONOS3-Mini (preset voice or voice clone).
+    Zonos,
 }
 
-/// Persisted voice preference (`tts` object in project.json).
+/// Persisted voice preference (`tts` object in project.json). The `Default` impl is
+/// the legacy default (MiMo) for old project files without a `tts` field; new projects
+/// are created with `new_project_default()` (ZONOS preset, Chinese Meilin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TtsPreference {
     #[serde(default)]
     pub engine: VoiceEngine,
     #[serde(default)]
     pub edge_voice: EdgeVoice,
+    #[serde(default)]
+    pub zonos_mode: ZonosMode,
+    #[serde(default)]
+    pub zonos_voice: ZonosVoice,
+    #[serde(default)]
+    pub zonos_language: ZonosLanguage,
+}
+
+impl TtsPreference {
+    /// New-project default: local ZONOS preset voice, Chinese Meilin.
+    pub fn new_project_default() -> Self {
+        TtsPreference {
+            engine: VoiceEngine::Zonos,
+            ..TtsPreference::default()
+        }
+    }
+
+    /// Engine configuration for the ZONOS level, derived from the persisted fields.
+    pub fn zonos_config(&self) -> ZonosConfig {
+        ZonosConfig::new(self.zonos_mode, self.zonos_language, self.zonos_voice)
+    }
 }
 
 /// One fallback-chain degradation (ticket 06 三级降级链): engine `from` was unavailable
@@ -196,7 +222,7 @@ pub fn create_project(
         failed: None,
         stages: BTreeMap::new(),
         fallbacks: Vec::new(),
-        tts: TtsPreference::default(),
+        tts: TtsPreference::new_project_default(),
     };
     save_project(&project, &dir)?;
     Ok(CreatedProject { project, dir })

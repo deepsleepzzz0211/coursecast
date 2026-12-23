@@ -19,8 +19,9 @@ bash "$HERE/check-ffmpeg-capabilities.sh" "$ROOT/packaging/dist/ffmpeg.exe"
 bash "$HERE/stage-resources.sh"
 npm --prefix "$ROOT/web" run build
 cd "$ROOT/crates/cc-app"
-# 安装包才需要资源七件套；dev 构建用基础 tauri.conf.json（不含 resources），
-# 避免主工作区没有 packaging/stage 时 tauri_build 校验失败。
+# 安装包才需要完整运行时资源（ffmpeg/ONNX/pdfium/CLI/ZONOS3 服务端与许可）；
+# dev 构建用基础 tauri.conf.json（不含 resources），避免主工作区没有
+# packaging/stage 时 tauri_build 校验失败。
 "../../web/node_modules/.bin/tauri" build --config tauri.bundle.conf.json
 
 # 3. 找到产物并核对体积预算（bundle 产在 workspace 的 target 下）

@@ -110,6 +110,9 @@ pub enum Error {
     #[error("MiMo API key not found: run voice_configure --api-key <key> first (the key is stored in the OS credential store)")]
     ApiKeyMissing,
 
+    #[error("ZONOS 模型未就绪：{message}")]
+    ModelNotReady { message: String },
+
     #[error("{0}")]
     InvalidArgument(String),
 
@@ -162,6 +165,7 @@ impl Error {
             Error::TtsUnauthorized { .. } => "tts_unauthorized",
             Error::CredentialStore(_) => "credential_store_failed",
             Error::ApiKeyMissing => "api_key_missing",
+            Error::ModelNotReady { .. } => "model_not_ready",
             Error::InvalidArgument(_) => "invalid_argument",
             Error::PathEscape(_) => "path_escape",
             Error::Io(_) => "io_error",
