@@ -12,6 +12,7 @@
 //! in-memory reference-audio URI cache (encode once per file, not once per page).
 
 use crate::error::{Error, Result};
+use crate::text::body_tail;
 use crate::tts::{TtsEngine, TtsRequest};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -32,18 +33,6 @@ fn failure(message: impl Into<String>) -> Error {
     Error::EngineFailure {
         engine: "mimo".into(),
         message: message.into(),
-    }
-}
-
-/// Tail of a response body for error messages — enough to identify the failure without
-/// dumping a huge payload into logs.
-fn body_tail(body: &str) -> String {
-    let body = body.trim();
-    if body.chars().count() <= 300 {
-        body.to_string()
-    } else {
-        let tail: String = body.chars().skip(body.chars().count() - 300).collect();
-        format!("…{tail}")
     }
 }
 
@@ -167,21 +156,25 @@ impl TtsEngine for MimoEngine {
             // guidance match on — never flattened into a generic engine failure
             return Err(Error::TtsUnauthorized {
                 engine: "mimo".into(),
-                message: body_tail(&text),
+                message: body_tail(&text, 300),
             });
         }
         if status != 200 {
-            return Err(failure(format!("HTTP {status}: {}", body_tail(&text))));
+            return Err(failure(format!("HTTP {status}: {}", body_tail(&text, 300))));
         }
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| failure(format!("response is not JSON: {e}: {}", body_tail(&text))))?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| {
+            failure(format!(
+                "response is not JSON: {e}: {}",
+                body_tail(&text, 300)
+            ))
+        })?;
         let data = value
             .pointer("/choices/0/message/audio/data")
             .and_then(Value::as_str)
             .ok_or_else(|| {
                 failure(format!(
                     "response missing choices[0].message.audio.data: {}",
-                    body_tail(&text)
+                    body_tail(&text, 300)
                 ))
             })?;
         BASE64

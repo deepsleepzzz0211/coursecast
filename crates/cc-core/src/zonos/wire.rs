@@ -3,6 +3,7 @@
 //! speaker-upload flow and unified error surfacing with `body_tail` truncation.
 
 use crate::error::{Error, Result};
+use crate::text::body_tail;
 use crate::zonos::catalog::ZonosLanguage;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -23,17 +24,6 @@ fn failure(message: impl Into<String>) -> Error {
     Error::EngineFailure {
         engine: "zonos".into(),
         message: message.into(),
-    }
-}
-
-/// Tail of an upstream error body for the user-facing failure message.
-pub fn body_tail(body: &str) -> String {
-    let body = body.trim();
-    if body.chars().count() <= 300 {
-        body.to_string()
-    } else {
-        let tail: String = body.chars().skip(body.chars().count() - 300).collect();
-        format!("…{tail}")
     }
 }
 
@@ -171,7 +161,7 @@ impl ZonosClient {
         let status = response.status().as_u16();
         if status != 200 {
             let text = response.text().unwrap_or_default();
-            return Err(failure(format!("HTTP {status}: {}", body_tail(&text))));
+            return Err(failure(format!("HTTP {status}: {}", body_tail(&text, 300))));
         }
         let bytes = response
             .bytes()
@@ -313,9 +303,9 @@ mod tests {
 
     #[test]
     fn body_tail_keeps_short_bodies_and_truncates_long_ones() {
-        assert_eq!(body_tail("  short error  "), "short error");
+        assert_eq!(body_tail("  short error  ", 300), "short error");
         let long = "x".repeat(400);
-        let tail = body_tail(&long);
+        let tail = body_tail(&long, 300);
         assert_eq!(tail.chars().count(), 301);
         assert!(tail.starts_with('…'));
         assert!(tail.ends_with(&"x".repeat(300)));

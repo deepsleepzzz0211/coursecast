@@ -21,6 +21,7 @@ pub mod slide;
 pub mod stage;
 pub mod state;
 pub mod status;
+pub mod text;
 pub mod timeline;
 pub mod tts;
 pub mod voice;

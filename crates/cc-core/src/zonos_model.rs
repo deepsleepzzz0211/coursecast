@@ -504,23 +504,6 @@ fn download_url(base_url: &str, path: &str) -> String {
     format!("{}/{}", base_url.trim_end_matches('/'), encode_path(path))
 }
 
-fn body_tail(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= 200 {
-        trimmed.to_string()
-    } else {
-        let tail: String = trimmed
-            .chars()
-            .rev()
-            .take(200)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("…{tail}")
-    }
-}
-
 fn http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -722,7 +705,10 @@ fn download_file(
         if !status.is_success() {
             let code = status.as_u16();
             let detail = response.text().unwrap_or_default();
-            last_error = format!("{url} 返回 HTTP {code}：{}", body_tail(&detail));
+            last_error = format!(
+                "{url} 返回 HTTP {code}：{}",
+                crate::text::body_tail(&detail, 200)
+            );
             if !(status.is_server_error() || code == 408 || code == 429) {
                 break;
             }
