@@ -261,7 +261,7 @@ $env:CC_ZONOS_SERVER = $Server
 $env:CC_ZONOS_EXTERNAL_PORT = "$deadPort"
 $env:CC_ZONOS_MIRROR_BASE_URL = 'http://127.0.0.1:9'
 foreach ($name in @('CC_ZONOS_BASE_URL', 'CC_ZONOS_TEST_MODEL_READY', 'CC_TTS_ENGINE', 'CC_FAKE_TTS_DELAY_MS')) {
-    Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable($name, $null)
 }
 
 $serverProcessesBefore = @(Get-Process -Name 'zonos3-server' -ErrorAction SilentlyContinue).Count
@@ -419,7 +419,7 @@ try {
         'voice_synthesize', '--project', $failId, '--engine', 'zonos', '--json'
     )
 } finally {
-    Remove-Item -Path 'Env:CC_ZONOS_BASE_URL' -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable('CC_ZONOS_BASE_URL', $null)
 }
 Assert-True ((Join-List $failSynth.generated) -eq '1') 'failover.synth.generated' (Join-List $failSynth.generated)
 Assert-True (@($failSynth.failed_pages).Count -eq 0) 'failover.synth.no_failed_pages' ''
