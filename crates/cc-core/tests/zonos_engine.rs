@@ -7,8 +7,9 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use cc_core::command::voice::{self, PreferencePatch, VOICE_PREVIEW_WAV};
-use cc_core::tts::{FallbackChain, SynthesisOptions};
+use cc_core::tts::SynthesisOptions;
 use cc_core::wav;
+use cc_core::FallbackChain;
 use cc_core::{
     create_project, load_project, save_project, set_voice_consent, synthesize_pages, Stage,
     TtsEngine, TtsEngineKind, TtsRequest, ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode,
@@ -898,6 +899,7 @@ fn zonos_preview_failure_is_returned_without_sapi_fallback() {
         ResponseTemplate::new(500).set_body_json(json!({ "detail": "preview exploded" }))
     });
     let chain = FallbackChain {
+        policy: Default::default(),
         engines: vec![
             Arc::new(ZonosEngine::new(
                 &mock.uri,

@@ -9,7 +9,8 @@ use crate::error::Result;
 use crate::matte::MatteEngine;
 use crate::render::OUTPUT_MP4;
 use crate::runtime::RuntimeConfig;
-use crate::tts::{FallbackChain, TtsEngine, TtsRequest};
+use crate::tts::{TtsEngine, TtsRequest};
+use crate::voice_chain::FallbackChain;
 use crate::{load_project, script, ProjectLock};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -84,10 +85,7 @@ fn chain_with_page_events(
             }) as Arc<dyn TtsEngine>
         })
         .collect();
-    FallbackChain {
-        engines,
-        events: chain.events.clone(),
-    }
+    FallbackChain::new(engines, chain.events.clone()).with_policy(chain.policy.clone())
 }
 
 fn segment_failure(
@@ -167,7 +165,7 @@ pub fn generate_with(
     let (_, lock_dir) = load_project(data_dir, project_id)?;
     let _lock = ProjectLock::acquire(&lock_dir)?;
     let (project, dir) = load_project(data_dir, project_id)?;
-    if voice::chain_requires_clone_consent(&project, chain) {
+    if crate::voice_chain::requires_clone_consent(&project.tts, chain) {
         require_voice_clone_consent(&dir)?;
     }
     let page_total = script::read_script_pages(&dir).map(|p| p.len() as u32).ok();

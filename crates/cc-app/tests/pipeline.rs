@@ -360,6 +360,7 @@ fn generate_reports_the_fallback_chain_degradation_as_the_ui_banner_source() {
         }
     }
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(FailingTts), Arc::new(FakeTtsEngine::new())],
         events: vec![cc_core::FallbackEvent {
             from: "mimo".to_string(),
@@ -775,7 +776,7 @@ fn real_mimo_full_generate() {
     )
     .unwrap();
 
-    let chain = cc_core::build_fallback_chain_with_config(
+    let chain = cc_core::voice_chain::for_engine(
         cc_core::TtsEngineKind::Mimo,
         &cc_core::runtime::RuntimeConfig::default(),
     )

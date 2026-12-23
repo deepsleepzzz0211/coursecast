@@ -7,9 +7,9 @@
 use cc_core::command::voice::{self, VOICE_PREVIEW_WAV};
 use cc_core::runtime::RuntimeConfig;
 use cc_core::{
-    build_fallback_chain_with_zonos_config, create_project, load_project, save_project,
-    set_voice_consent, synthesize_pages, SapiEngine, Stage, SynthesisOptions, TtsEngine,
-    TtsEngineKind, TtsRequest, ZonosConfig, ZonosEngine, ZonosLanguage, ZonosMode, ZonosVoice,
+    create_project, load_project, save_project, set_voice_consent, synthesize_pages, SapiEngine,
+    Stage, SynthesisOptions, TtsEngine, TtsEngineKind, TtsRequest, ZonosConfig, ZonosEngine,
+    ZonosLanguage, ZonosMode, ZonosVoice,
 };
 use std::net::TcpListener;
 use std::path::Path;
@@ -148,7 +148,7 @@ fn ready_model_start_failure_degrades_synthesis_only_to_sapi_and_preview_errors(
 
     // Model ready, but service startup fails during chain construction: only offline
     // SAPI is left, and the degradation event names zonos -> sapi with a readable reason.
-    let chain = build_fallback_chain_with_zonos_config(
+    let chain = cc_core::voice_chain::for_preference(
         TtsEngineKind::Zonos,
         None,
         ZonosConfig::default(),
@@ -231,6 +231,7 @@ fn zonos_http_failure_falls_back_to_sapi_after_retry_exhaustion() {
         ZonosConfig::default(),
     ));
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![zonos, Arc::new(SapiEngine::new())],
         events: Vec::new(),
     };
@@ -310,6 +311,7 @@ fn zonos_page_timeout_falls_back_to_sapi_after_retry_exhaustion() {
     let (id, dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
 
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(TimeoutZonos), Arc::new(SapiEngine::new())],
         events: Vec::new(),
     };
@@ -351,6 +353,7 @@ fn construction_fallback_event_is_persisted_even_when_all_pages_are_skipped() {
 
     // First run: a direct SAPI synthesis lands the page (no fallback event).
     let sapi_only = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(SapiEngine::new())],
         events: Vec::new(),
     };
@@ -378,6 +381,7 @@ fn construction_fallback_event_is_persisted_even_when_all_pages_are_skipped() {
         reason: "engine `zonos` failed: service unavailable".into(),
     };
     let degraded = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(SapiEngine::new())],
         events: vec![event.clone()],
     };
@@ -406,6 +410,7 @@ fn clone_without_reference_audio_refuses_without_sapi_fallback_or_server_call() 
     // Valid consent, clone mode, but no source/voice_ref.wav: the shared command must
     // fail with a structured precondition error and never slide to SAPI or call HTTP.
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![
             Arc::new(ZonosEngine::new(
                 "http://127.0.0.1:1",
@@ -450,15 +455,28 @@ fn clone_consent_gate_survives_zonos_construction_fallback_to_sapi() {
 
     // What the chain builder returns when a ready model's server cannot start:
     // only SAPI plus a construction-time zonos -> sapi event, with no ZONOS engine
-    // left in `engines` to advertise requires_voice_clone_consent().
-    let chain = cc_core::FallbackChain {
-        engines: vec![Arc::new(SapiEngine::new())],
-        events: vec![cc_core::FallbackEvent {
-            from: "zonos".into(),
-            to: "sapi".into(),
-            reason: "engine `zonos` failed: service startup failed".into(),
-        }],
+    // left in `engines` to advertise requires_voice_clone_consent(). The chain is
+    // built through the real voice-chain seam so the policy facts are populated.
+    let runtime = RuntimeConfig {
+        zonos_model_dir: tmp.path().join("model-cache"),
+        zonos_test_model_ready: true,
+        zonos_base_url: Ok(None),
+        zonos_external_port: dead_port(),
+        zonos_server_override: Some("Z:/definitely/not/zonos3-server.exe".into()),
+        ..RuntimeConfig::default()
     };
+    let chain = cc_core::voice_chain::for_preference(
+        TtsEngineKind::Zonos,
+        None,
+        ZonosConfig::new(ZonosMode::Clone, ZonosLanguage::Zh, ZonosVoice::Meilin),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(chain.engines.len(), 1);
+    assert_eq!(chain.engines[0].name(), "sapi");
+    assert_eq!(chain.events.len(), 1, "{:?}", chain.events);
+    assert_eq!(chain.events[0].from, "zonos");
+    assert_eq!(chain.events[0].to, "sapi");
     let err =
         voice::synthesize_with_chain(&data_dir, &id, &chain, None, &SynthesisOptions::default())
             .unwrap_err();
@@ -493,6 +511,7 @@ fn all_engines_failing_still_returns_the_unified_error_envelope() {
     let data_dir = tmp.path().join("data");
     let (id, _dir) = parsed_project_with_script(&data_dir, "第一页内容。\n");
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![Arc::new(TimeoutZonos)],
         events: Vec::new(),
     };

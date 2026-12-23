@@ -8,13 +8,14 @@ use crate::consent::{
 use crate::edge::EdgeVoice;
 use crate::error::{Error, Result};
 use crate::project::{save_project, TtsPreference, VoiceEngine};
-use crate::runtime::{self, RuntimeConfig};
+use crate::runtime::RuntimeConfig;
 use crate::stage;
 use crate::tts::{
-    synthesize_pages_locked, FallbackChain, SynthesisOptions, SynthesisReport, TtsEngine,
-    TtsEngineKind, TtsRequest,
+    synthesize_pages_locked, SynthesisOptions, SynthesisReport, TtsEngine, TtsEngineKind,
+    TtsRequest,
 };
 use crate::voice::configure_reference_audio_with;
+use crate::voice_chain::{self, FallbackChain};
 use crate::zonos::{ZonosLanguage, ZonosMode, ZonosVoice};
 use crate::{load_project, ProjectLock};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -73,17 +74,8 @@ pub fn synthesize_with_config(
     options: &SynthesisOptions,
     runtime: &RuntimeConfig,
 ) -> Result<SynthesisReport> {
-    let chain = if preference == TtsEngineKind::Zonos {
-        let (project, _) = load_project(data_dir, project_id)?;
-        runtime::tts_chain_with_zonos_config(
-            preference,
-            Some(project.tts.edge_voice),
-            project.tts.zonos_config(),
-            runtime,
-        )?
-    } else {
-        runtime::tts_chain_with_config(preference, runtime)?
-    };
+    let (project, _) = load_project(data_dir, project_id)?;
+    let chain = voice_chain::for_override(preference, Some(&project.tts), runtime)?;
     synthesize_with_chain(data_dir, project_id, &chain, pages, options)
 }
 
@@ -114,7 +106,7 @@ pub fn synthesize_with_chain_locked(
     // 合规门：真正会走克隆引擎（MiMo 有 Key 时才在链里；ZONOS 克隆按引擎模式判定）
     // 之前必须有《声音授权确认》；ZONOS 克隆即使构造失败只剩 SAPI 降级也要先授权；
     // 预置合成不需要授权。
-    if chain_requires_clone_consent(&project, chain) {
+    if voice_chain::requires_clone_consent(&project.tts, chain) {
         require_voice_clone_consent(&dir)?;
     }
     synthesize_pages_locked(data_dir, project_id, chain, pages, options)
@@ -191,25 +183,9 @@ impl PreferencePatch {
     }
 }
 
-/// True when the chain can speak with a cloned voice (MiMo or ZONOS clone). For a
-/// ZONOS clone project whose ZONOS engine failed during chain construction (leaving
-/// only the SAPI fallback plus a `from: zonos` event), the consent gate still applies:
-/// the user must authorise cloning before any clone run may degrade to SAPI.
-pub(crate) fn chain_requires_clone_consent(
-    project: &crate::Project,
-    chain: &FallbackChain,
-) -> bool {
-    chain
-        .engines
-        .iter()
-        .any(|engine| engine.requires_voice_clone_consent())
-        || (project.tts.zonos_mode == ZonosMode::Clone
-            && chain.events.iter().any(|event| event.from == "zonos"))
-}
-
 /// Build the fallback chain from the project's persisted voice preference (ZONOS,
 /// MiMo clone or Edge preset). App generate/preview use this; CLI/MCP explicit
-/// `engine` overrides still go through `runtime::tts_chain`.
+/// `engine` overrides go through `voice_chain::for_override`.
 pub fn chain_for_project(data_dir: &Path, project_id: &str) -> Result<FallbackChain> {
     chain_for_project_with(data_dir, project_id, &RuntimeConfig::from_env())
 }
@@ -221,17 +197,7 @@ pub fn chain_for_project_with(
     runtime: &RuntimeConfig,
 ) -> Result<FallbackChain> {
     let (project, _) = load_project(data_dir, project_id)?;
-    let kind = match project.tts.engine {
-        VoiceEngine::Zonos => TtsEngineKind::Zonos,
-        VoiceEngine::Mimo => TtsEngineKind::Mimo,
-        VoiceEngine::Edge => TtsEngineKind::Edge,
-    };
-    runtime::tts_chain_with_zonos_config(
-        kind,
-        Some(project.tts.edge_voice),
-        project.tts.zonos_config(),
-        runtime,
-    )
+    voice_chain::for_project(&project.tts, runtime)
 }
 
 /// Configure the voice: ingest reference audio, store the API key, record the consent
@@ -464,7 +430,7 @@ fn zonos_chain_error(reason: &str) -> Error {
 /// gate; ZONOS preset preview needs none.
 pub fn preview_chain(data_dir: &Path, project_id: &str, chain: &FallbackChain) -> Result<Value> {
     let (project, dir) = load_project(data_dir, project_id)?;
-    if chain_requires_clone_consent(&project, chain) {
+    if voice_chain::requires_clone_consent(&project.tts, chain) {
         require_voice_clone_consent(&dir)?;
     }
     let zonos_chain = chain.engines.iter().any(|e| e.name() == "zonos")

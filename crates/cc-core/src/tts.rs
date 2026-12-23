@@ -9,17 +9,15 @@
 mod page;
 
 use self::page::{PageOutcome, PageSynthesis};
-use crate::edge::EdgeVoice;
 use crate::error::{Error, Result};
 use crate::project::FallbackEvent;
-use crate::runtime::RuntimeConfig;
 use crate::stage;
 use crate::state::Stage;
+use crate::voice_chain::FallbackChain;
 use crate::wav;
 use crate::{load_project, save_project, ProjectLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// One page's synthesis request. `style` is the free-form delivery instruction (the
 /// user-role message for MiMo, may be empty); `rate` is the speech-rate multiplier
@@ -329,169 +327,6 @@ impl std::fmt::Display for TtsEngineKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// The TTS fallback chain (ticket 06 三级降级链): engines in preference order plus the
-/// degradation events already observed while building it. Every page tries the engines
-/// in order; an engine that cannot even be constructed (no stored MiMo key) is simply
-/// absent from `engines` and shows up in `events`.
-pub struct FallbackChain {
-    /// Engines in preference order; index 0 is tried first for every page.
-    pub engines: Vec<Arc<dyn TtsEngine>>,
-    /// Construction-time degradation events (e.g. no API key → the next level takes over).
-    pub events: Vec<FallbackEvent>,
-}
-
-impl std::fmt::Debug for FallbackChain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FallbackChain")
-            .field(
-                "engines",
-                &self.engines.iter().map(|e| e.name()).collect::<Vec<_>>(),
-            )
-            .field("events", &self.events)
-            .finish()
-    }
-}
-
-impl FallbackChain {
-    /// A chain with exactly one engine: no fallback possible, behavior identical to the
-    /// pre-chain orchestration (this is what `--engine fake` and engine-injecting tests use).
-    pub fn single(engine: Arc<dyn TtsEngine>) -> Self {
-        FallbackChain {
-            engines: vec![engine],
-            events: Vec::new(),
-        }
-    }
-}
-
-const REAL_REGISTRY: [TtsEngineKind; 3] = [
-    TtsEngineKind::Mimo,
-    TtsEngineKind::Edge,
-    TtsEngineKind::Sapi,
-];
-
-fn build_engine(
-    kind: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    zonos: crate::zonos::ZonosConfig,
-    runtime: &RuntimeConfig,
-) -> Result<Arc<dyn TtsEngine>> {
-    match kind {
-        TtsEngineKind::Zonos => Ok(Arc::new(crate::ZonosEngine::from_runtime(zonos, runtime)?)),
-        TtsEngineKind::Mimo => Ok(Arc::new(crate::MimoEngine::from_runtime(runtime)?)),
-        TtsEngineKind::Edge => Ok(Arc::new(match edge_voice {
-            Some(voice) => crate::EdgeEngine::with_voice(voice),
-            None => crate::EdgeEngine::from_runtime(runtime)?,
-        })),
-        TtsEngineKind::Sapi => Ok(Arc::new(crate::SapiEngine::from_runtime(runtime))),
-        TtsEngineKind::Fake => Ok(Arc::new(FakeTtsEngine::new())),
-    }
-}
-
-/// Build the fallback chain for `preferred` with the default Edge voice.
-pub fn build_fallback_chain(preferred: TtsEngineKind) -> Result<FallbackChain> {
-    build_fallback_chain_with_voice(preferred, None)
-}
-
-/// Build the fallback chain for `preferred` with an explicit runtime configuration.
-pub fn build_fallback_chain_with_config(
-    preferred: TtsEngineKind,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    build_fallback_chain_with_voice_config(preferred, None, runtime)
-}
-
-/// Build the fallback chain for `preferred`: the preferred engine first, then every later
-/// registry engine in order. `Fake` yields its single offline engine; `edge_voice`
-/// overrides the Edge level (project preference) and defaults to `CC_EDGE_VOICE`/Xiaoxiao.
-/// An engine that cannot be constructed in this environment (no stored MiMo key) records
-/// a degradation event and is skipped, so a resolvable preference always ends at SAPI.
-///
-/// ZONOS degrades only to offline SAPI (never online Edge).
-///
-/// `runtime::tts_chain` is the shell-facing entry point: it also honors the
-/// `CC_TTS_ENGINE=fake` test seam and the fake delay knob.
-pub fn build_fallback_chain_with_voice(
-    preferred: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-) -> Result<FallbackChain> {
-    build_fallback_chain_with_voice_config(preferred, edge_voice, &RuntimeConfig::from_env())
-}
-
-/// Like `build_fallback_chain_with_voice`, with an explicit runtime configuration.
-pub fn build_fallback_chain_with_voice_config(
-    preferred: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    build_fallback_chain_with_zonos_config(
-        preferred,
-        edge_voice,
-        crate::zonos::ZonosConfig::default(),
-        runtime,
-    )
-}
-
-/// Like `build_fallback_chain_with_voice`, with the project's ZONOS preference
-/// (mode/voice/language) applied when the chain starts at ZONOS.
-pub fn build_fallback_chain_with_zonos(
-    preferred: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    zonos: crate::zonos::ZonosConfig,
-) -> Result<FallbackChain> {
-    build_fallback_chain_with_zonos_config(preferred, edge_voice, zonos, &RuntimeConfig::from_env())
-}
-
-/// Like `build_fallback_chain_with_zonos`, with an explicit runtime configuration.
-pub fn build_fallback_chain_with_zonos_config(
-    preferred: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    zonos: crate::zonos::ZonosConfig,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    if preferred == TtsEngineKind::Fake {
-        return Ok(FallbackChain::single(Arc::new(FakeTtsEngine::new())));
-    }
-    if preferred == TtsEngineKind::Zonos {
-        let mut engines: Vec<Arc<dyn TtsEngine>> = Vec::new();
-        let mut events = Vec::new();
-        match build_engine(TtsEngineKind::Zonos, edge_voice, zonos, runtime) {
-            Ok(engine) => engines.push(engine),
-            // A not-ready local model cache is a setup error, not a service failure:
-            // surface `model_not_ready` directly with prepare guidance and never fall
-            // back to SAPI (or Edge) in that case.
-            Err(err @ Error::ModelNotReady { .. }) => return Err(err),
-            Err(err) => events.push(FallbackEvent {
-                from: TtsEngineKind::Zonos.as_str().to_string(),
-                to: TtsEngineKind::Sapi.as_str().to_string(),
-                reason: err.to_string(),
-            }),
-        }
-        engines.push(Arc::new(crate::SapiEngine::from_runtime(runtime)));
-        return Ok(FallbackChain { engines, events });
-    }
-    let start = REAL_REGISTRY
-        .iter()
-        .position(|kind| *kind == preferred)
-        .expect("every non-fake/non-zonos TtsEngineKind is in REAL_REGISTRY");
-    let mut engines = Vec::new();
-    let mut events = Vec::new();
-    for (i, kind) in REAL_REGISTRY.iter().enumerate().skip(start) {
-        match build_engine(*kind, edge_voice, zonos, runtime) {
-            Ok(engine) => engines.push(engine),
-            Err(err) => match REAL_REGISTRY.get(i + 1) {
-                Some(next) => events.push(FallbackEvent {
-                    from: kind.as_str().to_string(),
-                    to: next.as_str().to_string(),
-                    reason: err.to_string(),
-                }),
-                // the last level itself is unavailable: nothing can take over
-                None => return Err(err),
-            },
-        }
-    }
-    Ok(FallbackChain { engines, events })
 }
 
 /// Convenience wrapper for tests and standalone callers: acquires the project lock and

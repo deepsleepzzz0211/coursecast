@@ -474,6 +474,7 @@ fn an_edge_failure_slides_the_real_chain_to_the_next_level() {
 
     let blocked = EdgeEngine::new().with_endpoint(format!("ws://127.0.0.1:{}/tc", dead_port()));
     let chain = cc_core::FallbackChain {
+        policy: Default::default(),
         engines: vec![
             std::sync::Arc::new(blocked),
             std::sync::Arc::new(cc_core::FakeTtsEngine::new()),

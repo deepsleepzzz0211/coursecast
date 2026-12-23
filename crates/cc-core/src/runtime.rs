@@ -5,15 +5,10 @@
 use crate::edge::EdgeVoice;
 use crate::error::Result;
 use crate::matte::{MatteEngine, RvmEngine, DEFAULT_MODEL_REL};
-use crate::tts::{
-    build_fallback_chain_with_voice_config, build_fallback_chain_with_zonos_config, FakeTtsEngine,
-    FallbackChain, TtsEngineKind,
-};
-use crate::zonos::ZonosConfig;
+use crate::tts::FakeTtsEngine;
 use crate::zonos_model;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Resolved runtime configuration: paths, endpoints, model cache locations and test
@@ -364,79 +359,15 @@ pub fn model_path_with(runtime: &RuntimeConfig) -> PathBuf {
     runtime.rvm_model.clone()
 }
 
-/// Offline fake TTS engine; `CC_FAKE_TTS_DELAY_MS` is the acceptance-test seam that
-/// makes kill -9 land mid-synthesis deterministically.
-pub fn fake_tts_engine() -> FakeTtsEngine {
-    fake_tts_engine_with(&RuntimeConfig::from_env())
-}
-
-/// Offline fake TTS engine with an explicit runtime configuration.
+/// Offline fake TTS engine with an explicit runtime configuration;
+/// `CC_FAKE_TTS_DELAY_MS` is the acceptance-test seam that makes kill -9 land
+/// mid-synthesis deterministically.
 pub fn fake_tts_engine_with(runtime: &RuntimeConfig) -> FakeTtsEngine {
     let mut fake = FakeTtsEngine::new();
     if let Some(ms) = runtime.fake_tts_delay_ms {
         fake = fake.slow_first_attempts(u32::MAX, Duration::from_millis(ms));
     }
     fake
-}
-
-/// Build the TTS chain for a user preference with the default Edge voice.
-/// `CC_TTS_ENGINE=fake` is the test seam and overrides the preference.
-pub fn tts_chain(preference: TtsEngineKind) -> Result<FallbackChain> {
-    tts_chain_with_voice(preference, None)
-}
-
-/// Build the TTS chain with an explicit runtime configuration.
-pub fn tts_chain_with_config(
-    preference: TtsEngineKind,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    tts_chain_with_voice_config(preference, None, runtime)
-}
-
-/// Build the TTS chain with an explicit Edge voice (project preference). The fake test
-/// seam overrides every real preference.
-pub fn tts_chain_with_voice(
-    preference: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-) -> Result<FallbackChain> {
-    tts_chain_with_voice_config(preference, edge_voice, &RuntimeConfig::from_env())
-}
-
-/// Build the TTS chain with an explicit Edge voice and runtime configuration.
-pub fn tts_chain_with_voice_config(
-    preference: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    tts_chain_with_zonos_config(preference, edge_voice, ZonosConfig::default(), runtime)
-}
-
-/// Build the TTS chain with the project's Edge and ZONOS preferences. The fake test
-/// seam overrides every real preference.
-pub fn tts_chain_with_zonos(
-    preference: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    zonos: ZonosConfig,
-) -> Result<FallbackChain> {
-    tts_chain_with_zonos_config(preference, edge_voice, zonos, &RuntimeConfig::from_env())
-}
-
-/// Build the TTS chain with explicit Edge/ZONOS preferences and runtime configuration.
-pub fn tts_chain_with_zonos_config(
-    preference: TtsEngineKind,
-    edge_voice: Option<EdgeVoice>,
-    zonos: ZonosConfig,
-    runtime: &RuntimeConfig,
-) -> Result<FallbackChain> {
-    if runtime.force_fake_tts || preference == TtsEngineKind::Fake {
-        return Ok(FallbackChain::single(Arc::new(fake_tts_engine_with(
-            runtime,
-        ))));
-    }
-    if preference == TtsEngineKind::Zonos {
-        return build_fallback_chain_with_zonos_config(preference, edge_voice, zonos, runtime);
-    }
-    build_fallback_chain_with_voice_config(preference, edge_voice, runtime)
 }
 
 /// The matte backend: the fake seam or the real RVM engine. Calls `prepare()` so ORT is
@@ -483,30 +414,9 @@ mod tests {
     }
 
     #[test]
-    fn fake_chain_is_a_single_fake_engine() {
-        let chain = tts_chain_with_config(TtsEngineKind::Fake, &RuntimeConfig::default()).unwrap();
-        assert_eq!(chain.engines.len(), 1);
-        assert_eq!(chain.engines[0].name(), "fake");
-        assert_eq!(chain.engines[0].model(), "fake-sine-24k");
-    }
-
-    #[test]
     fn unknown_engine_is_a_structured_invalid_argument() {
-        let err = "nope".parse::<TtsEngineKind>().unwrap_err();
+        let err = "nope".parse::<crate::tts::TtsEngineKind>().unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)));
-    }
-
-    #[test]
-    fn explicit_edge_voice_changes_the_engine_model() {
-        let runtime = RuntimeConfig {
-            edge_voice: Ok(EdgeVoice::Yunxi),
-            ..RuntimeConfig::default()
-        };
-        let chain =
-            tts_chain_with_voice_config(TtsEngineKind::Edge, Some(EdgeVoice::Yunxi), &runtime)
-                .unwrap();
-        assert_eq!(chain.engines[0].name(), "edge");
-        assert_eq!(chain.engines[0].model(), "zh-CN-YunxiNeural");
     }
 
     #[test]
