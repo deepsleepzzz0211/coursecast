@@ -171,8 +171,8 @@ impl std::fmt::Debug for ZonosEngine {
 
 impl ZonosEngine {
     /// Explicit-endpoint constructor (mock/test seam). It marks the model cache check
-    /// as already satisfied because the caller bypassed [`ZonosEngine::from_env`], which
-    /// is the production constructor that verifies the cache and resolves the service.
+    /// as already satisfied because the caller bypassed [`ZonosEngine::from_runtime`],
+    /// which is the production constructor that verifies the cache and resolves the service.
     pub fn new(base_url: impl Into<String>, config: ZonosConfig) -> Self {
         let model_checked = OnceLock::new();
         let _ = model_checked.set(Ok(()));

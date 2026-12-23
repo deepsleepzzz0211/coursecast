@@ -6,9 +6,12 @@ import type { EdgeVoice, TtsPreference, VoiceEngineKind, ZonosLanguage, ZonosMod
 function eligibility(
   consent: boolean,
   hasPerson: boolean,
-  engine: VoiceEngineKind,
-  zonosMode: ZonosMode
+  engine: VoiceEngineKind | undefined,
+  zonosMode: ZonosMode | undefined
 ): { ok: boolean; reason?: string } {
+  if (!engine) {
+    return { ok: false, reason: "配音方式尚未加载，请稍后重试" };
+  }
   if (engine === "mimo" && !consent) {
     return {
       ok: false,
@@ -42,21 +45,22 @@ export const wizard = reactive({
   missing: [] as string[],
   loaded: false,
 
-  // Read-through views for templates and gates; values come from core responses.
-  get engine(): VoiceEngineKind {
-    return this.tts?.engine ?? voiceCatalog.catalog?.defaults.engine ?? "mimo";
+  // Read-through views for templates and gates; values come only from core responses
+  // (persisted project tts or the core-owned catalog defaults), never local fallbacks.
+  get engine(): VoiceEngineKind | undefined {
+    return this.tts?.engine ?? voiceCatalog.catalog?.defaults.engine;
   },
-  get edgeVoice(): EdgeVoice {
-    return this.tts?.edge_voice ?? voiceCatalog.catalog?.defaults.edge_voice ?? "xiaoxiao";
+  get edgeVoice(): EdgeVoice | undefined {
+    return this.tts?.edge_voice ?? voiceCatalog.catalog?.defaults.edge_voice;
   },
-  get zonosMode(): ZonosMode {
-    return this.tts?.zonos_mode ?? voiceCatalog.catalog?.defaults.zonos_mode ?? "preset";
+  get zonosMode(): ZonosMode | undefined {
+    return this.tts?.zonos_mode ?? voiceCatalog.catalog?.defaults.zonos_mode;
   },
-  get zonosLanguage(): ZonosLanguage {
-    return this.tts?.zonos_language ?? voiceCatalog.catalog?.defaults.zonos_language ?? "zh";
+  get zonosLanguage(): ZonosLanguage | undefined {
+    return this.tts?.zonos_language ?? voiceCatalog.catalog?.defaults.zonos_language;
   },
-  get zonosVoice(): ZonosVoice {
-    return this.tts?.zonos_voice ?? voiceCatalog.catalog?.defaults.zonos_voice ?? "meilin";
+  get zonosVoice(): ZonosVoice | undefined {
+    return this.tts?.zonos_voice ?? voiceCatalog.catalog?.defaults.zonos_voice;
   },
 
   /** Adopt the canonical preference returned by `voice_status` / `voice_configure`. */

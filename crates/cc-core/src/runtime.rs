@@ -99,15 +99,18 @@ impl RuntimeConfig {
             &|name| std::env::var_os(name),
             cwd.as_deref(),
             exe.as_deref(),
+            &std::env::temp_dir(),
         )
     }
 
     /// Pure resolution seam used by the precedence tests: `env` supplies raw values,
-    /// `cwd`/`exe` stand in for the process filesystem context.
+    /// `cwd`/`exe` stand in for the process filesystem context, and `temp_dir` is the
+    /// process temp directory resolved once by the caller.
     fn resolve(
         env: &dyn Fn(&str) -> Option<OsString>,
         cwd: Option<&Path>,
         exe: Option<&Path>,
+        temp_dir: &Path,
     ) -> Self {
         let exe_dir = exe.and_then(Path::parent);
         let nonempty_os = |name: &str| env(name).filter(|v| !v.is_empty());
@@ -224,7 +227,7 @@ impl RuntimeConfig {
 
         let zonos_model_dir = nonempty_os(zonos_model::ZONOS_MODEL_DIR_ENV)
             .map(PathBuf::from)
-            .unwrap_or_else(|| zonos_model::default_model_dir());
+            .unwrap_or_else(zonos_model::default_model_dir);
 
         let zonos_mirror_base = env(zonos_model::ZONOS_MIRROR_BASE_ENV)
             .and_then(|value| value.into_string().ok())
@@ -275,12 +278,11 @@ impl RuntimeConfig {
             .filter(|ms| *ms > 0);
 
         let force_fake_tts =
-            env("CC_TTS_ENGINE").is_some_and(|value| value == OsString::from("fake"));
-        let fake_matte =
-            env("CC_MATTE_ENGINE").is_some_and(|value| value == OsString::from("fake"));
+            env("CC_TTS_ENGINE").is_some_and(|value| value.to_str() == Some("fake"));
+        let fake_matte = env("CC_MATTE_ENGINE").is_some_and(|value| value.to_str() == Some("fake"));
 
         RuntimeConfig {
-            temp_dir: std::env::temp_dir(),
+            temp_dir: temp_dir.to_path_buf(),
             ffmpeg_exe,
             pdfium_dll,
             rvm_model,
@@ -403,7 +405,12 @@ mod tests {
         cwd: Option<&Path>,
         exe: Option<&Path>,
     ) -> RuntimeConfig {
-        RuntimeConfig::resolve(&|name| env.get(name).cloned(), cwd, exe)
+        RuntimeConfig::resolve(
+            &|name| env.get(name).cloned(),
+            cwd,
+            exe,
+            &std::env::temp_dir(),
+        )
     }
 
     fn touch(path: &Path) {
@@ -537,6 +544,13 @@ mod tests {
             config.zonos_server_override,
             Some(tmp.path().join("server.exe"))
         );
+    }
+
+    #[test]
+    fn temp_dir_is_supplied_by_the_caller_not_read_inside_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig::resolve(&|_| None, None, None, tmp.path());
+        assert_eq!(config.temp_dir, tmp.path());
     }
 
     #[test]

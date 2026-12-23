@@ -102,6 +102,7 @@ pub fn finish(
     input: AudioPayload<'_>,
     option: FinishOption,
 ) -> Result<Vec<u8>> {
+    std::fs::create_dir_all(&runtime.temp_dir)?;
     let pair = TempFiles::new(runtime, Some(input.extension));
     let src = pair
         .src
@@ -127,6 +128,7 @@ pub fn finish(
 /// Finish an audio file already on disk (no copy through the caller) into validated
 /// pipeline WAV bytes. Used by reference-audio ingest.
 pub fn finish_file(runtime: &RuntimeConfig, src: &Path, option: FinishOption) -> Result<Vec<u8>> {
+    std::fs::create_dir_all(&runtime.temp_dir)?;
     let pair = TempFiles::new(runtime, None);
     finish_files(runtime, src, &pair.dest, option)?;
     let bytes = std::fs::read(&pair.dest).map_err(|e| Error::EngineFailure {

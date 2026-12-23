@@ -23,20 +23,26 @@ fn parsed_project(data_dir: &Path, language: ZonosLanguage) -> String {
     id
 }
 
-/// Engine double with a fixed family, failure mode and call counter.
+/// Engine double with a fixed family, outcome and call counter.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Succeed,
+    Fail,
+}
+
 struct Double {
     kind: TtsEngineKind,
     name: &'static str,
-    fail: bool,
+    outcome: Outcome,
     calls: AtomicU32,
 }
 
 impl Double {
-    fn new(kind: TtsEngineKind, name: &'static str, fail: bool) -> Self {
+    fn new(kind: TtsEngineKind, name: &'static str, outcome: Outcome) -> Self {
         Double {
             kind,
             name,
-            fail,
+            outcome,
             calls: AtomicU32::new(0),
         }
     }
@@ -56,12 +62,12 @@ impl TtsEngine for Double {
     }
 
     fn requires_voice_clone_consent(&self) -> bool {
-        self.name == "mimo"
+        self.kind == TtsEngineKind::Mimo
     }
 
     fn synthesize(&self, request: &TtsRequest) -> cc_core::Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
+        if matches!(self.outcome, Outcome::Fail) {
             return Err(cc_core::Error::EngineFailure {
                 engine: self.name.into(),
                 message: "injected".into(),
@@ -75,9 +81,15 @@ impl TtsEngine for Double {
 fn non_zonos_chain_preview_tries_engines_in_order_and_uses_the_generic_sample() {
     let tmp = tempfile::tempdir().unwrap();
     let id = parsed_project(tmp.path(), ZonosLanguage::Zh);
-    let first = Arc::new(Double::new(TtsEngineKind::Edge, "edge", true));
-    let second = Arc::new(Double::new(TtsEngineKind::Sapi, "sapi", false));
-    let chain = FallbackChain::new(vec![first.clone(), second.clone()], Vec::new());
+    let first = Arc::new(Double::new(TtsEngineKind::Edge, "edge", Outcome::Fail));
+    let second = Arc::new(Double::new(TtsEngineKind::Sapi, "sapi", Outcome::Succeed));
+    let chain = FallbackChain::new(
+        vec![
+            Arc::clone(&first) as Arc<dyn TtsEngine>,
+            Arc::clone(&second) as Arc<dyn TtsEngine>,
+        ],
+        Vec::new(),
+    );
 
     let result = voice::preview_chain(tmp.path(), &id, &chain).unwrap();
     assert_eq!(result["ok"], true, "{result}");
@@ -98,9 +110,12 @@ fn clone_preview_requires_consent_on_non_zonos_chains() {
     let tmp = tempfile::tempdir().unwrap();
     let id = parsed_project(tmp.path(), ZonosLanguage::Zh);
     let (_, dir) = load_project(tmp.path(), &id).unwrap();
-    let mimo = Arc::new(Double::new(TtsEngineKind::Mimo, "mimo", false));
+    let mimo = Arc::new(Double::new(TtsEngineKind::Mimo, "mimo", Outcome::Succeed));
     let chain = FallbackChain::new(
-        vec![mimo.clone(), Arc::new(FakeTtsEngine::new())],
+        vec![
+            Arc::clone(&mimo) as Arc<dyn TtsEngine>,
+            Arc::new(FakeTtsEngine::new()),
+        ],
         Vec::new(),
     );
 
@@ -125,12 +140,12 @@ fn clone_preview_requires_consent_on_non_zonos_chains() {
 fn bare_engine_preview_uses_the_zonos_sample_for_a_zonos_kind_engine() {
     let tmp = tempfile::tempdir().unwrap();
     let zh_id = parsed_project(tmp.path(), ZonosLanguage::Zh);
-    let zh_engine = Double::new(TtsEngineKind::Zonos, "zonos", false);
+    let zh_engine = Double::new(TtsEngineKind::Zonos, "zonos", Outcome::Succeed);
     let result = voice::preview(tmp.path(), &zh_id, &zh_engine).unwrap();
     assert_eq!(result["text"], ZONOS_SAMPLE_TEXT_ZH);
 
     let en_id = parsed_project(tmp.path(), ZonosLanguage::En);
-    let en_engine = Double::new(TtsEngineKind::Zonos, "zonos", false);
+    let en_engine = Double::new(TtsEngineKind::Zonos, "zonos", Outcome::Succeed);
     let result = voice::preview(tmp.path(), &en_id, &en_engine).unwrap();
     assert_eq!(result["text"], ZONOS_SAMPLE_TEXT_EN);
 }
